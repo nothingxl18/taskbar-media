@@ -1,0 +1,51 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # If the repo only contains taskbar_media_rs.zip, unzip it here.
+      # If Cargo.toml is already at the top level, build straight from the repo.
+      - name: Unzip source if needed
+        shell: pwsh
+        run: |
+          if (Test-Path "taskbar_media_rs.zip") {
+            Expand-Archive -Path "taskbar_media_rs.zip" -DestinationPath "_src" -Force
+            "SRC=_src/taskbar_media_rs" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            "SRC=." | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.SRC }}
+
+      - name: Build (release)
+        shell: pwsh
+        run: |
+          cd $env:SRC
+          cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taskbar_media
+          path: ${{ env.SRC }}/target/release/taskbar_media.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.SRC }}/target/release/taskbar_media.exe
