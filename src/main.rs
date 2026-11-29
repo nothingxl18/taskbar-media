@@ -4086,13 +4086,34 @@ impl App {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as LRESULT; // never steal focus from the user's app
+    if msg == WM_NCHITTEST {
+        let interactive = APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|app| {
+                    hwnd == app.pill.hwnd
+                        || hwnd == app.popup.hwnd
+                        || hwnd == app.quit.hwnd
+                        || hwnd == app.dock.hwnd
+                        || hwnd == app.panel.hwnd
+                }))
+                .unwrap_or(false)
+        });
+
+        if interactive {
+            return HTCLIENT as LRESULT;
+        }
     }
+
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
+
     let handled = APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut g) => g.as_mut().and_then(|app| app.handle(hwnd, msg, wp, lp)),
-        Err(_) => None, // re-entrant call while a message is already being handled
+        Err(_) => None,
     });
+
     match handled {
         Some(r) => r,
         None => DefWindowProcW(hwnd, msg, wp, lp),
