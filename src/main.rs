@@ -1,6 +1,5 @@
 // ============================================================================
-// Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py (complete)
-//
+// Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py
 //   * taskbar pill (idle circle <-> media text + visualizer bars), anchored next to the tray
 //   * click the pill -> compact popup player; right-click -> quit popup
 //   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
