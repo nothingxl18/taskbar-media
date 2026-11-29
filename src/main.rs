@@ -19,7 +19,7 @@ use std::io::Write;
 use std::mem;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -918,32 +918,143 @@ fn apply_overlay_styles(hwnd: HWND) {
     }
 }
 
-// Low-level mouse hook (installed only while a popup is open): a click outside closes it.
+// Global low-level mouse hook = the single source of mouse input for every overlay window.
+// Windows does not reliably deliver hover/clicks to near-transparent layered windows, so we
+// hit-test our own windows' rectangles here and post the events to the main window instead.
 const Z: AtomicI32 = AtomicI32::new(0);
-static POP_RECTS: [AtomicI32; 12] = [Z; 12]; // 3 popups x (l, t, r, b); r <= l means "closed"
+static HIT_RECTS: [AtomicI32; 20] = [Z; 20]; // 5 targets x (l, t, r, b); r <= l means "not shown"
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static CUR_TARGET: AtomicI32 = AtomicI32::new(-1);
+static LAST_MOVE_MS: AtomicU32 = AtomicU32::new(0);
+static SWALLOW_L: AtomicBool = AtomicBool::new(false);
+static SWALLOW_R: AtomicBool = AtomicBool::new(false);
 
+const T_PILL: usize = 0;
+const T_POPUP: usize = 1;
+const T_QUIT: usize = 2;
+const T_DOCK: usize = 3;
+const T_PANEL: usize = 4;
+const WM_APP_MOUSE: u32 = WM_APP + 3;
+const MK_MOVE: usize = 1;
+const MK_LEAVE: usize = 2;
+const MK_LDOWN: usize = 3;
+const MK_LUP: usize = 4;
+const MK_RDOWN: usize = 5;
+const MK_RUP: usize = 6;
+const MK_WHEEL: usize = 7;
+
+fn set_hit_rect(t: usize, l: i32, tp: i32, r: i32, b: i32) {
+    HIT_RECTS[t * 4].store(l, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 1].store(tp, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 2].store(r, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 3].store(b, Ordering::Relaxed);
+}
+
+fn clear_hit_rect(t: usize) {
+    set_hit_rect(t, 0, 0, 0, 0);
+}
+
+// popups keep their old indices: 0 = media popup, 1 = quit popup, 2 = dashboard
 fn set_pop_rect(i: usize, l: i32, t: i32, r: i32, b: i32) {
-    POP_RECTS[i * 4].store(l, Ordering::Relaxed);
-    POP_RECTS[i * 4 + 1].store(t, Ordering::Relaxed);
-    POP_RECTS[i * 4 + 2].store(r, Ordering::Relaxed);
-    POP_RECTS[i * 4 + 3].store(b, Ordering::Relaxed);
+    set_hit_rect([T_POPUP, T_QUIT, T_PANEL][i], l, t, r, b);
 }
 
 fn clear_pop_rect(i: usize) {
-    set_pop_rect(i, 0, 0, 0, 0);
+    clear_hit_rect([T_POPUP, T_QUIT, T_PANEL][i]);
+}
+
+fn hit_rect(t: usize) -> (i32, i32, i32, i32) {
+    (
+        HIT_RECTS[t * 4].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 1].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 2].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 3].load(Ordering::Relaxed),
+    )
+}
+
+fn rect_open(r: (i32, i32, i32, i32)) -> bool {
+    r.2 > r.0 && r.3 > r.1
+}
+
+fn point_in(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    rect_open(r) && x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+}
+
+/// Which of our windows is under the cursor (topmost first), or -1.
+fn hit_target(x: i32, y: i32) -> i32 {
+    for t in [T_POPUP, T_QUIT, T_PANEL, T_PILL, T_DOCK] {
+        if point_in(hit_rect(t), x, y) {
+            return t as i32;
+        }
+    }
+    -1
+}
+
+fn post_mouse(target: i32, kind: usize, delta: i16, x: i32, y: i32) {
+    let wp = ((target as usize) & 0xFF) | (kind << 8) | ((delta as u16 as usize) << 16);
+    let lp = (((y as i64) << 32) | (x as u32 as i64)) as isize;
+    unsafe {
+        PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_MOUSE, wp, lp);
+    }
 }
 
 unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && (wp as u32 == WM_LBUTTONDOWN || wp as u32 == WM_RBUTTONDOWN) {
+    if code >= 0 {
         let info = &*(lp as *const MSLLHOOKSTRUCT);
-        for i in 0..3usize {
-            let l = POP_RECTS[i * 4].load(Ordering::Relaxed);
-            let t = POP_RECTS[i * 4 + 1].load(Ordering::Relaxed);
-            let r = POP_RECTS[i * 4 + 2].load(Ordering::Relaxed);
-            let b = POP_RECTS[i * 4 + 3].load(Ordering::Relaxed);
-            if r > l && b > t && (info.pt.x < l || info.pt.x >= r || info.pt.y < t || info.pt.y >= b) {
-                PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_OUTSIDE, i, 0);
+        let (x, y) = (info.pt.x, info.pt.y);
+        let msg = wp as u32;
+        if msg == WM_MOUSEMOVE {
+            let t = hit_target(x, y);
+            let cur = CUR_TARGET.load(Ordering::Relaxed);
+            if t != cur {
+                if cur >= 0 {
+                    post_mouse(cur, MK_LEAVE, 0, x, y);
+                }
+                CUR_TARGET.store(t, Ordering::Relaxed);
+                if t >= 0 {
+                    LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
+                    post_mouse(t, MK_MOVE, 0, x, y);
+                }
+            } else if t >= 0 {
+                // while over one of our windows: moves at ~60 Hz for hover effects
+                let last = LAST_MOVE_MS.load(Ordering::Relaxed);
+                if info.time.wrapping_sub(last) >= 15 {
+                    LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
+                    post_mouse(t, MK_MOVE, 0, x, y);
+                }
+            }
+        } else if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+            // a click outside an open popup closes it (posted first so toggling works)
+            for (i, tgt) in [(0usize, T_POPUP), (1usize, T_QUIT), (2usize, T_PANEL)] {
+                let r = hit_rect(tgt);
+                if rect_open(r) && !point_in(r, x, y) {
+                    PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_OUTSIDE, i, 0);
+                }
+            }
+            let t = hit_target(x, y);
+            if t >= 0 {
+                let left = msg == WM_LBUTTONDOWN;
+                if left {
+                    SWALLOW_L.store(true, Ordering::Relaxed);
+                } else {
+                    SWALLOW_R.store(true, Ordering::Relaxed);
+                }
+                post_mouse(t, if left { MK_LDOWN } else { MK_RDOWN }, 0, x, y);
+                return 1; // our window consumed the click: don't pass it to the app underneath
+            }
+        } else if msg == WM_LBUTTONUP || msg == WM_RBUTTONUP {
+            let left = msg == WM_LBUTTONUP;
+            let flag = if left { &SWALLOW_L } else { &SWALLOW_R };
+            if flag.swap(false, Ordering::Relaxed) {
+                post_mouse(hit_target(x, y), if left { MK_LUP } else { MK_RUP }, 0, x, y);
+                return 1;
+            }
+        } else if msg == WM_MOUSEWHEEL {
+            let t = hit_target(x, y);
+            if t == T_PANEL as i32 {
+                let delta = (info.mouseData >> 16) as u16 as i16;
+                post_mouse(t, MK_WHEEL, delta, x, y);
+                return 1;
             }
         }
     }
@@ -2698,6 +2809,14 @@ impl App {
                 log("could not register the Ctrl+Alt+D hotkey (already in use?)");
             }
         }
+        unsafe {
+            self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
+            if self.mouse_hook.is_null() {
+                log(&format!("mouse hook FAILED (err={}); falling back to window messages", GetLastError()));
+            } else {
+                log("global mouse hook installed");
+            }
+        }
         self.pill_relayout();
         self.pill_keep_on_top();
         log(&format!(
@@ -2772,6 +2891,9 @@ impl App {
         let x = if POSITION_RIGHT { (self.pill.anchor_x - wp as f32) as i32 } else { self.pill.anchor_x as i32 };
         self.pill.last_pos = Some((x, y));
         self.pill.surf.present(self.pill.hwnd, x, y, wp, hp, 255);
+        if self.pill.visible {
+            set_hit_rect(T_PILL, x, y, x + wp, y + hp);
+        }
     }
 
     fn pill_paint(&mut self) {
@@ -2806,6 +2928,7 @@ impl App {
                     ShowWindow(self.pill.hwnd, SW_HIDE);
                 }
                 self.pill.visible = false;
+                clear_hit_rect(T_PILL);
             }
             return;
         }
@@ -2961,8 +3084,12 @@ impl App {
         }
     }
 
-    fn pill_msg(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
+    fn pill_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
+            WM_APP_MOUSE => {
+                self.on_mouse(wp, lp);
+                Some(0)
+            }
             WM_LBUTTONDOWN => {
                 self.pill_press(true);
                 Some(0)
@@ -3014,20 +3141,8 @@ impl App {
     // ------------------------------------------------------------------------------------
     // mouse hook (only while a popup is open)
     // ------------------------------------------------------------------------------------
-    fn sync_hook(&mut self) {
-        let any = self.popup.visible || self.quit.visible || self.panel.visible;
-        unsafe {
-            if any && self.mouse_hook.is_null() {
-                self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
-                if self.mouse_hook.is_null() {
-                    log(&format!("SetWindowsHookExW failed, err={}", GetLastError()));
-                }
-            } else if !any && !self.mouse_hook.is_null() {
-                UnhookWindowsHookEx(self.mouse_hook);
-                self.mouse_hook = null_mut();
-            }
-        }
-    }
+    /// The mouse hook is installed once at startup (see `start`); nothing to do per popup.
+    fn sync_hook(&mut self) {}
 
     fn screen_clamp_x(&self, x: i32, w: i32) -> i32 {
         let m = (4.0 * self.s) as i32;
@@ -3114,52 +3229,55 @@ impl App {
         self.sync_hook();
     }
 
+    fn popup_hover(&mut self, lx: f32, ly: f32) {
+        let mut hv = 0;
+        for (i, r) in popup_btn_rects().iter().enumerate() {
+            if in_rect(*r, lx, ly) {
+                hv = i as i32 + 1;
+            }
+        }
+        if hv != self.popup.hover {
+            self.popup.hover = hv;
+            self.popup_draw(false);
+        }
+    }
+
+    fn popup_leave(&mut self) {
+        if self.popup.hover != 0 {
+            self.popup.hover = 0;
+            self.popup_draw(false);
+        }
+    }
+
+    fn popup_click(&mut self, lx: f32, ly: f32) {
+        for (i, r) in popup_btn_rects().iter().enumerate() {
+            if in_rect(*r, lx, ly) {
+                let cmd = match i {
+                    0 => MediaCmd::Prev,
+                    1 => MediaCmd::Toggle,
+                    _ => MediaCmd::Next,
+                };
+                self.media.command(cmd);
+            }
+        }
+    }
+
+    /// Window-level mouse messages (only used if the global hook could not be installed).
     fn popup_msg(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
         let s = self.s;
+        let (px, py) = mouse_xy(lp);
+        let (x, y) = (px as f32 / s, py as f32 / s);
         match msg {
             WM_MOUSEMOVE => {
-                let (px, py) = mouse_xy(lp);
-                if !self.popup.tracking {
-                    self.popup.tracking = true;
-                    unsafe {
-                        let mut t = TRACKMOUSEEVENT { cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.popup.hwnd, dwHoverTime: 0 };
-                        TrackMouseEvent(&mut t);
-                    }
-                }
-                let (x, y) = (px as f32 / s, py as f32 / s);
-                let mut hv = 0;
-                for (i, r) in popup_btn_rects().iter().enumerate() {
-                    if in_rect(*r, x, y) {
-                        hv = i as i32 + 1;
-                    }
-                }
-                if hv != self.popup.hover {
-                    self.popup.hover = hv;
-                    self.popup_draw(false);
-                }
+                self.popup_hover(x, y);
                 Some(0)
             }
             WM_MOUSELEAVE => {
-                self.popup.tracking = false;
-                if self.popup.hover != 0 {
-                    self.popup.hover = 0;
-                    self.popup_draw(false);
-                }
+                self.popup_leave();
                 Some(0)
             }
             WM_LBUTTONDOWN => {
-                let (px, py) = mouse_xy(lp);
-                let (x, y) = (px as f32 / s, py as f32 / s);
-                for (i, r) in popup_btn_rects().iter().enumerate() {
-                    if in_rect(*r, x, y) {
-                        let cmd = match i {
-                            0 => MediaCmd::Prev,
-                            1 => MediaCmd::Toggle,
-                            _ => MediaCmd::Next,
-                        };
-                        self.media.command(cmd);
-                    }
-                }
+                self.popup_click(x, y);
                 Some(0)
             }
             _ => None,
@@ -3211,41 +3329,46 @@ impl App {
         self.sync_hook();
     }
 
+    fn quit_hover(&mut self, lx: f32, ly: f32) {
+        let hv = in_rect(quit_btn_rect(), lx, ly);
+        if hv != self.quit.hover {
+            self.quit.hover = hv;
+            self.quit_draw();
+        }
+    }
+
+    fn quit_leave(&mut self) {
+        if self.quit.hover {
+            self.quit.hover = false;
+            self.quit_draw();
+        }
+    }
+
+    fn quit_click(&mut self, lx: f32, ly: f32) {
+        if in_rect(quit_btn_rect(), lx, ly) {
+            log("quit requested from the popup");
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    /// Window-level mouse messages (only used if the global hook could not be installed).
     fn quit_msg(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
         let s = self.s;
+        let (px, py) = mouse_xy(lp);
+        let (x, y) = (px as f32 / s, py as f32 / s);
         match msg {
             WM_MOUSEMOVE => {
-                let (px, py) = mouse_xy(lp);
-                if !self.quit.tracking {
-                    self.quit.tracking = true;
-                    unsafe {
-                        let mut t = TRACKMOUSEEVENT { cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.quit.hwnd, dwHoverTime: 0 };
-                        TrackMouseEvent(&mut t);
-                    }
-                }
-                let hv = in_rect(quit_btn_rect(), px as f32 / s, py as f32 / s);
-                if hv != self.quit.hover {
-                    self.quit.hover = hv;
-                    self.quit_draw();
-                }
+                self.quit_hover(x, y);
                 Some(0)
             }
             WM_MOUSELEAVE => {
-                self.quit.tracking = false;
-                if self.quit.hover {
-                    self.quit.hover = false;
-                    self.quit_draw();
-                }
+                self.quit_leave();
                 Some(0)
             }
             WM_LBUTTONDOWN => {
-                let (px, py) = mouse_xy(lp);
-                if in_rect(quit_btn_rect(), px as f32 / s, py as f32 / s) {
-                    log("quit requested from the popup");
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
-                }
+                self.quit_click(x, y);
                 Some(0)
             }
             _ => None,
@@ -3274,6 +3397,7 @@ impl App {
                     ShowWindow(self.dock.hwnd, SW_HIDE);
                 }
                 self.dock.visible = false;
+                clear_hit_rect(T_DOCK);
             }
             return;
         }
@@ -3283,6 +3407,7 @@ impl App {
                 ShowWindow(self.dock.hwnd, SW_SHOWNOACTIVATE);
             }
             self.dock.visible = true;
+            set_hit_rect(T_DOCK, self.dock.x, self.dock.y, self.dock.x + self.dock.w, self.dock.y + self.dock.h);
             log("dock line shown");
         }
         raise_overlay(self.dock.hwnd);
@@ -3325,40 +3450,43 @@ impl App {
         }
     }
 
+    fn dock_enter(&mut self) {
+        if !self.dock.logged_move {
+            self.dock.logged_move = true;
+            log("dock line: cursor is over it (hover works)");
+        }
+        if self.dock_can_open() && self.dock.dwell.is_none() {
+            self.dock.dwell = Some(Instant::now());
+            unsafe {
+                SetTimer(self.dock.hwnd, ID_DWELL, 16, None);
+            }
+        }
+    }
+
+    fn dock_leave(&mut self) {
+        self.cancel_dwell();
+    }
+
+    fn dock_click(&mut self) {
+        log("dock line clicked");
+        if self.dock_can_open() {
+            self.cancel_dwell();
+            self.open_panel();
+        }
+    }
+
     fn dock_msg(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE => {
-                if !self.dock.logged_move {
-                    self.dock.logged_move = true;
-                    log("dock line received mouse input (hover works)");
-                }
-                let can = self.dock_can_open();
-                if !self.dock.tracking {
-                    self.dock.tracking = true;
-                    unsafe {
-                        let mut t = TRACKMOUSEEVENT { cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.dock.hwnd, dwHoverTime: 0 };
-                        TrackMouseEvent(&mut t);
-                    }
-                }
-                if can && self.dock.dwell.is_none() {
-                    self.dock.dwell = Some(Instant::now());
-                    unsafe {
-                        SetTimer(self.dock.hwnd, ID_DWELL, 16, None);
-                    }
-                }
+                self.dock_enter();
                 Some(0)
             }
             WM_MOUSELEAVE => {
-                self.dock.tracking = false;
-                self.cancel_dwell();
+                self.dock_leave();
                 Some(0)
             }
             WM_LBUTTONDOWN => {
-                log("dock line clicked");
-                if self.dock_can_open() {
-                    self.cancel_dwell();
-                    self.open_panel();
-                }
+                self.dock_click();
                 Some(0)
             }
             WM_TIMER => {
@@ -3378,6 +3506,68 @@ impl App {
                 Some(0)
             }
             _ => None,
+        }
+    }
+
+    /// Mouse events from the global hook (posted to the main window).
+    fn on_mouse(&mut self, wp: WPARAM, lp: LPARAM) {
+        let t = wp & 0xFF; // 0xFF = none
+        let kind = (wp >> 8) & 0xFF;
+        let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
+        let x = ((lp as i64) & 0xFFFF_FFFF) as u32 as i32;
+        let y = ((lp as i64) >> 32) as i32;
+        let s = self.s;
+        if kind == MK_LUP {
+            self.panel_up();
+            return;
+        }
+        if kind == MK_RUP {
+            return;
+        }
+        let loc = |ox: i32, oy: i32| ((x - ox) as f32 / s, (y - oy) as f32 / s);
+        match t {
+            T_PILL => match kind {
+                MK_LDOWN => self.pill_press(true),
+                MK_RDOWN => self.pill_press(false),
+                _ => {}
+            },
+            T_POPUP => {
+                let o = self.popup.pos;
+                let (lx, ly) = loc(o.0, o.1);
+                match kind {
+                    MK_MOVE => self.popup_hover(lx, ly),
+                    MK_LEAVE => self.popup_leave(),
+                    MK_LDOWN => self.popup_click(lx, ly),
+                    _ => {}
+                }
+            }
+            T_QUIT => {
+                let o = self.quit.pos;
+                let (lx, ly) = loc(o.0, o.1);
+                match kind {
+                    MK_MOVE => self.quit_hover(lx, ly),
+                    MK_LEAVE => self.quit_leave(),
+                    MK_LDOWN => self.quit_click(lx, ly),
+                    _ => {}
+                }
+            }
+            T_DOCK => match kind {
+                MK_MOVE => self.dock_enter(),
+                MK_LEAVE => self.dock_leave(),
+                MK_LDOWN => self.dock_click(),
+                _ => {}
+            },
+            T_PANEL => {
+                let (lx, ly) = loc(self.panel.cur.0, self.panel.cur.1);
+                match kind {
+                    MK_MOVE => self.panel_move(lx, ly),
+                    MK_LEAVE => self.panel_leave(),
+                    MK_LDOWN => self.panel_down(lx, ly),
+                    MK_WHEEL => self.panel_wheel(delta as f32),
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3760,6 +3950,111 @@ impl App {
         }
     }
 
+    fn panel_down(&mut self, x: f32, y: f32) {
+        if y >= PANEL_H - 23.0 {
+            self.panel.drag_y0 = Some(y); // handle bar: click or drag down to close
+        } else if y < TABS_BOTTOM {
+            let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 3.0)) as i32).clamp(0, 2) as usize;
+            self.set_tab(tab);
+        } else if self.panel.tab <= 1 {
+            let l = media_layout(self.panel.tab == 1);
+            for (i, r) in media_btn_rects(&l).iter().enumerate() {
+                if in_rect(*r, x, y) {
+                    let cmd = match i {
+                        0 => MediaCmd::Prev,
+                        1 => MediaCmd::Toggle,
+                        _ => MediaCmd::Next,
+                    };
+                    self.media.command(cmd);
+                }
+            }
+            if self.panel.tab == 0 && (in_rect(cal_prev_rect(), x, y) || in_rect(cal_next_rect(), x, y)) {
+                let delta: i32 = if in_rect(cal_prev_rect(), x, y) { -1 } else { 1 };
+                let m0 = self.panel.cal_m as i32 - 1 + delta;
+                self.panel.cal_y += m0.div_euclid(12);
+                self.panel.cal_m = (m0.rem_euclid(12) + 1) as u32;
+                self.render_panel_full();
+                self.panel_present();
+            }
+        } else if let Some(i) = self.hit_tile(x, y) {
+            let hw = self.panel.wins[i].hwnd;
+            self.finish_hide_panel();
+            focus_window(hw);
+        }
+    }
+
+    fn panel_move(&mut self, x: f32, y: f32) {
+        if let Some(y0) = self.panel.drag_y0 {
+            if y - y0 > 24.0 {
+                self.panel.drag_y0 = None;
+                self.close_panel();
+            }
+            return;
+        }
+        match self.panel.tab {
+            0 | 1 => {
+                let l = media_layout(self.panel.tab == 1);
+                let mut hv = 0;
+                for (i, r) in media_btn_rects(&l).iter().enumerate() {
+                    if in_rect(*r, x, y) {
+                        hv = i as i32 + 1;
+                    }
+                }
+                if hv != self.panel.btn_hover {
+                    self.panel.btn_hover = hv;
+                    self.render_panel_full();
+                    self.panel_present();
+                }
+            }
+            _ => {
+                let hi = self.hit_tile(x, y);
+                if hi != self.panel.win_hover {
+                    self.panel.win_hover = hi;
+                    self.render_panel_full();
+                    self.panel_present();
+                    self.preview_hover_changed(hi);
+                }
+            }
+        }
+    }
+
+    fn panel_up(&mut self) {
+        if self.panel.drag_y0.take().is_some() {
+            self.close_panel(); // released without dragging = plain click on the handle
+        }
+    }
+
+    fn panel_wheel(&mut self, delta: f32) {
+        if self.panel.tab == 2 {
+            let ms = max_scroll(self.panel.wins.len());
+            let ns = (self.panel.scroll - delta / 120.0 * 48.0).clamp(0.0, ms);
+            if ns != self.panel.scroll {
+                self.panel.scroll = ns;
+                self.panel.win_hover = None;
+                self.hide_preview();
+                self.render_panel_full();
+                self.panel_present();
+            }
+        }
+    }
+
+    fn panel_leave(&mut self) {
+        if self.panel.drag_y0.take().is_some() {
+            self.close_panel(); // handle dragged out of the panel
+            return;
+        }
+        let had = self.panel.win_hover.is_some() || self.panel.btn_hover != 0;
+        self.panel.win_hover = None;
+        self.panel.btn_hover = 0;
+        if self.panel.tab == 2 {
+            self.preview_hover_changed(None);
+        }
+        if had && self.panel.visible {
+            self.render_panel_full();
+            self.panel_present();
+        }
+    }
+
     fn panel_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let s = self.s;
         match msg {
@@ -3787,125 +4082,25 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 let (px, py) = mouse_xy(lp);
-                let (x, y) = (px as f32 / s, py as f32 / s);
-                if y >= PANEL_H - 23.0 {
-                    self.panel.drag_y0 = Some(y);
-                    unsafe {
-                        SetCapture(self.panel.hwnd);
-                    }
-                } else if y < TABS_BOTTOM {
-                    let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 3.0)) as i32).clamp(0, 2) as usize;
-                    self.set_tab(tab);
-                } else if self.panel.tab <= 1 {
-                    let l = media_layout(self.panel.tab == 1);
-                    for (i, r) in media_btn_rects(&l).iter().enumerate() {
-                        if in_rect(*r, x, y) {
-                            let cmd = match i {
-                                0 => MediaCmd::Prev,
-                                1 => MediaCmd::Toggle,
-                                _ => MediaCmd::Next,
-                            };
-                            self.media.command(cmd);
-                        }
-                    }
-                    if self.panel.tab == 0 && (in_rect(cal_prev_rect(), x, y) || in_rect(cal_next_rect(), x, y)) {
-                        let delta: i32 = if in_rect(cal_prev_rect(), x, y) { -1 } else { 1 };
-                        let m0 = self.panel.cal_m as i32 - 1 + delta;
-                        self.panel.cal_y += m0.div_euclid(12);
-                        self.panel.cal_m = (m0.rem_euclid(12) + 1) as u32;
-                        self.render_panel_full();
-                        self.panel_present();
-                    }
-                } else if let Some(i) = self.hit_tile(x, y) {
-                    let hw = self.panel.wins[i].hwnd;
-                    self.finish_hide_panel();
-                    focus_window(hw);
-                }
+                self.panel_down(px as f32 / s, py as f32 / s);
                 Some(0)
             }
             WM_MOUSEMOVE => {
                 let (px, py) = mouse_xy(lp);
-                let (x, y) = (px as f32 / s, py as f32 / s);
-                if !self.panel.tracking {
-                    self.panel.tracking = true;
-                    unsafe {
-                        let mut t = TRACKMOUSEEVENT { cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.panel.hwnd, dwHoverTime: 0 };
-                        TrackMouseEvent(&mut t);
-                    }
-                }
-                if let Some(y0) = self.panel.drag_y0 {
-                    if y - y0 > 24.0 {
-                        self.panel.drag_y0 = None;
-                        unsafe {
-                            ReleaseCapture();
-                        }
-                        self.close_panel();
-                    }
-                    return Some(0);
-                }
-                match self.panel.tab {
-                    0 | 1 => {
-                        let l = media_layout(self.panel.tab == 1);
-                        let mut hv = 0;
-                        for (i, r) in media_btn_rects(&l).iter().enumerate() {
-                            if in_rect(*r, x, y) {
-                                hv = i as i32 + 1;
-                            }
-                        }
-                        if hv != self.panel.btn_hover {
-                            self.panel.btn_hover = hv;
-                            self.render_panel_full();
-                            self.panel_present();
-                        }
-                    }
-                    _ => {
-                        let hi = self.hit_tile(x, y);
-                        if hi != self.panel.win_hover {
-                            self.panel.win_hover = hi;
-                            self.render_panel_full();
-                            self.panel_present();
-                            self.preview_hover_changed(hi);
-                        }
-                    }
-                }
+                self.panel_move(px as f32 / s, py as f32 / s);
                 Some(0)
             }
             WM_MOUSELEAVE => {
-                self.panel.tracking = false;
-                let had = self.panel.win_hover.is_some() || self.panel.btn_hover != 0;
-                self.panel.win_hover = None;
-                self.panel.btn_hover = 0;
-                if self.panel.tab == 2 {
-                    self.preview_hover_changed(None);
-                }
-                if had && self.panel.visible {
-                    self.render_panel_full();
-                    self.panel_present();
-                }
+                self.panel_leave();
                 Some(0)
             }
             WM_LBUTTONUP => {
-                if self.panel.drag_y0.take().is_some() {
-                    unsafe {
-                        ReleaseCapture();
-                    }
-                    self.close_panel(); // released without dragging = plain click on the handle
-                }
+                self.panel_up();
                 Some(0)
             }
             WM_MOUSEWHEEL => {
-                if self.panel.tab == 2 {
-                    let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32;
-                    let ms = max_scroll(self.panel.wins.len());
-                    let ns = (self.panel.scroll - delta / 120.0 * 48.0).clamp(0.0, ms);
-                    if ns != self.panel.scroll {
-                        self.panel.scroll = ns;
-                        self.panel.win_hover = None;
-                        self.hide_preview();
-                        self.render_panel_full();
-                        self.panel_present();
-                    }
-                }
+                let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32;
+                self.panel_wheel(delta);
                 Some(0)
             }
             _ => None,
@@ -4038,8 +4233,13 @@ impl App {
     // dispatch / shutdown
     // ------------------------------------------------------------------------------------
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        // with the global hook active it owns all mouse input; ignore window-level mouse messages
+        let is_mouse = (0x0200..=0x020E).contains(&msg) || msg == WM_MOUSELEAVE; // WM_MOUSEFIRST..=WM_MOUSELAST
+        if is_mouse && !self.mouse_hook.is_null() && hwnd != self.preview.hwnd {
+            return Some(0);
+        }
         if hwnd == self.pill.hwnd {
-            self.pill_msg(msg, wp)
+            self.pill_msg(msg, wp, lp)
         } else if hwnd == self.popup.hwnd {
             self.popup_msg(msg, lp)
         } else if hwnd == self.quit.hwnd {
@@ -4086,25 +4286,6 @@ impl App {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        let interactive = APP.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|g| g.as_ref().map(|app| {
-                    hwnd == app.pill.hwnd
-                        || hwnd == app.popup.hwnd
-                        || hwnd == app.quit.hwnd
-                        || hwnd == app.dock.hwnd
-                        || hwnd == app.panel.hwnd
-                }))
-                .unwrap_or(false)
-        });
-
-        if interactive {
-            return HTCLIENT as LRESULT;
-        }
-    }
-
     if msg == WM_MOUSEACTIVATE {
         return MA_NOACTIVATE as LRESULT;
     }
