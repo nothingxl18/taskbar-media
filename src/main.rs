@@ -1,1 +1,4580 @@
-placeholder
+// ============================================================================
+// Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py
+//   * taskbar pill (idle circle <-> media text + visualizer bars), anchored next to the tray
+//   * click the pill -> compact popup player; right-click -> quit popup
+//   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
+//     -> dashboard (profile, media, calendar, weather, RAM/CPU, workspaces + live previews)
+//   * Ctrl+Alt+D toggles the dashboard too (handy if the line is ever hidden)
+//   * everything is drawn on the CPU (tiny-skia + fontdue): no GPU required
+//
+// A log file (taskbar_media.log) is written next to the exe (or in %TEMP%).
+// ============================================================================
+#![windows_subsystem = "windows"]
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::Write;
+use std::mem;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use fontdue::{Font, FontSettings};
+use tiny_skia::{Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWMWA_CLOAKED, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::SystemInformation::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ----------------------------------------------------------------------------
+// CONFIGURATION (same names/values as the Python script)
+// ----------------------------------------------------------------------------
+const POSITION_RIGHT: bool = true; // true = right side of taskbar near tray, false = left side
+const OFFSET_X: f32 = 10.0;
+const OFFSET_Y: f32 = 5.0;
+const V_MARGIN: f32 = 8.0;
+const EXTRA_HEIGHT: i32 = 3;
+
+const NUM_BARS: usize = 12;
+const BAR_WIDTH: f32 = 3.0;
+const BAR_GAP: f32 = 2.0;
+const BAR_HEIGHT: f32 = 15.0;
+
+const SMOOTHNESS: f32 = 75.0;
+const SENSITIVITY: f32 = 55.0;
+const AUTO_GAIN: bool = true;
+const AUTO_GAIN_HALF_LIFE: f32 = 3.0;
+const MIN_PEAK: f32 = 2e-3;
+const NOISE_GATE: f32 = 1e-3;
+
+const FRAMERATE: u32 = 60;
+const HIDE_IDLE_AFTER: f64 = 5.0;
+const PEEK_SECONDS: f64 = 5.0;
+const PEEK_SHOW_PAUSED_TITLE: bool = true;
+const MAX_TEXT_WIDTH: f32 = 215.0;
+const FREQ_MIN: f32 = 1000.0;
+const FREQ_MAX: f32 = 10000.0;
+const OWNER_TRICK: bool = true;
+const PAD: f32 = 8.0;
+
+const IDLE_TICK_MS: u32 = 200;
+const POPUP_TICK_MS: u32 = 100;
+const MEDIA_POLL_ACTIVE: f64 = 1.0;
+const MEDIA_POLL_IDLE: f64 = 2.0;
+const DEVICE_CHECK_SECONDS: f64 = 4.0;
+const BLOCK: usize = 2048;
+
+// dashboard
+const DASH_ENABLED: bool = true;
+const DASH_DWELL: Duration = Duration::from_millis(600); // hold on the bottom line to open
+const DASH_LINE_W: f32 = 120.0;
+const DASH_HOT_W: f32 = 240.0;
+const DOCK_H: f32 = 10.0;
+const DASH_FPS: u32 = 30;
+const PREVIEW_DELAY: Duration = Duration::from_millis(400);
+const WEATHER_LAT: f64 = 23.8103; // <-- set to your city's latitude
+const WEATHER_LON: f64 = 90.4125; // <-- set to your city's longitude
+const WEATHER_FAHRENHEIT: bool = false;
+const WEATHER_REFRESH: Duration = Duration::from_secs(1200);
+
+// ----------------------------------------------------------------------------
+// PALETTE
+// ----------------------------------------------------------------------------
+type Rgba = [u8; 4];
+const P_BG: Rgba = [24, 24, 27, 255]; // BACKGROUND #18181b
+const P_BORDER: Rgba = [63, 63, 66, 255]; // BORDER #3f3f42
+const P_FG: Rgba = [229, 231, 235, 255]; // TEXT_COLOR #e5e7eb
+const P_SUB: Rgba = [156, 163, 175, 255]; // #9ca3af
+const P_TRACK: Rgba = [39, 39, 42, 255]; // #27272a
+const P_WHITE: Rgba = [255, 255, 255, 255];
+const HIT: Rgba = [0, 0, 0, 4]; // near-invisible fill that still receives the mouse
+
+const D_BG: Rgba = [10, 17, 28, 255];
+const D_CARD: Rgba = [18, 28, 45, 255];
+const D_BORDER: Rgba = [30, 42, 63, 255];
+const D_DIM: Rgba = [163, 174, 194, 255];
+const D_MUTED: Rgba = [125, 138, 160, 255];
+
+// timers / messages
+const ID_TICK: usize = 1;
+const ID_TOP: usize = 2;
+const ID_TOP2: usize = 3;
+const ID_DWELL: usize = 4;
+const ID_ANIM: usize = 5;
+const ID_FRAME: usize = 6;
+const ID_PREVIEW: usize = 7;
+const ID_PHIDE: usize = 8;
+const WM_APP_OUTSIDE: u32 = WM_APP + 1; // wParam = popup index (0 media popup, 1 quit popup, 2 dashboard)
+const WM_APP_TOP: u32 = WM_APP + 2; // foreground window changed
+const HOTKEY_ID: i32 = 1;
+
+// ----------------------------------------------------------------------------
+// LOGGING / ERRORS
+// ----------------------------------------------------------------------------
+static START: OnceLock<Instant> = OnceLock::new();
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+fn now_s() -> f64 {
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+fn init_log() {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    dirs.push(std::env::temp_dir());
+    for d in dirs {
+        let p = d.join("taskbar_media.log");
+        if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() {
+            let _ = LOG_FILE.set(p);
+            return;
+        }
+    }
+}
+
+fn log(msg: &str) {
+    if let Some(p) = LOG_FILE.get() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "[{:9.2}] {}", now_s(), msg);
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn message_box(title: &str, text: &str) {
+    unsafe {
+        MessageBoxW(null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn mouse_xy(lp: LPARAM) -> (i32, i32) {
+    let v = lp as usize;
+    (((v & 0xFFFF) as u16) as i16 as i32, (((v >> 16) & 0xFFFF) as u16) as i16 as i32)
+}
+
+fn ease_out(p: f32) -> f32 {
+    1.0 - (1.0 - p).powi(3)
+}
+
+fn ease_in(p: f32) -> f32 {
+    p * p * p
+}
+
+fn with_alpha(c: Rgba, a: u8) -> Rgba {
+    [c[0], c[1], c[2], a]
+}
+
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [l(a[0], b[0]), l(a[1], b[1]), l(a[2], b[2]), l(a[3], b[3])]
+}
+
+// ----------------------------------------------------------------------------
+// REGISTRY / ACCENT
+// ----------------------------------------------------------------------------
+fn reg_dword(root: HKEY, sub: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let mut v: u32 = 0;
+        let mut sz: u32 = 4;
+        let r = RegGetValueW(root, wide(sub).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut c_void, &mut sz);
+        if r == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+fn reg_string(root: HKEY, sub: &str, name: &str) -> Option<String> {
+    unsafe {
+        let mut buf = [0u16; 520];
+        let mut sz: u32 = (buf.len() * 2) as u32;
+        let r = RegGetValueW(root, wide(sub).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut sz);
+        if r != 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+fn windows_accent() -> Rgba {
+    if let Some(v) = reg_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\DWM", "AccentColor") {
+        return [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, 255];
+    }
+    [0x93, 0x99, 0xb2, 255]
+}
+
+/// Lift the accent to a lightness that stays readable on the dark dashboard.
+fn readable_accent(c: Rgba) -> Rgba {
+    let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let l = (mx + mn) / 2.0;
+    let d = mx - mn;
+    let s = if d == 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
+    let h = if d == 0.0 {
+        0.0
+    } else if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    let (s2, l2) = (s.min(0.62), l.max(0.64));
+    let cc = (1.0 - (2.0 * l2 - 1.0).abs()) * s2;
+    let x = cc * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h as i32 {
+        0 => (cc, x, 0.0),
+        1 => (x, cc, 0.0),
+        2 => (0.0, cc, x),
+        3 => (0.0, x, cc),
+        4 => (x, 0.0, cc),
+        _ => (cc, 0.0, x),
+    };
+    let m = l2 - cc / 2.0;
+    [((r1 + m) * 255.0).round() as u8, ((g1 + m) * 255.0).round() as u8, ((b1 + m) * 255.0).round() as u8, 255]
+}
+
+// ----------------------------------------------------------------------------
+// TIME / CALENDAR / SYSTEM STATS
+// ----------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct Now {
+    y: i32,
+    mo: u32,
+    d: u32,
+    h: u32,
+    mi: u32,
+    s: u32,
+}
+
+fn local_now() -> Now {
+    unsafe {
+        let mut st: SYSTEMTIME = mem::zeroed();
+        GetLocalTime(&mut st);
+        Now { y: st.wYear as i32, mo: st.wMonth as u32, d: st.wDay as u32, h: st.wHour as u32, mi: st.wMinute as u32, s: st.wSecond as u32 }
+    }
+}
+
+const MONTHS: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+/// 0 = Monday ... 6 = Sunday (Sakamoto's algorithm)
+fn dow_mon0(y: i32, m: u32, d: u32) -> u32 {
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let yy = if m < 3 { y - 1 } else { y };
+    let sun0 = ((yy + yy / 4 - yy / 100 + yy / 400 + t[(m - 1) as usize] + d as i32) % 7) as u32;
+    (sun0 + 6) % 7
+}
+
+fn greeting(h: u32) -> &'static str {
+    if h < 12 {
+        "Good morning"
+    } else if h < 17 {
+        "Good afternoon"
+    } else {
+        "Good evening"
+    }
+}
+
+fn uptime_text() -> String {
+    let mut s = unsafe { GetTickCount64() } / 1000;
+    let d = s / 86400;
+    s %= 86400;
+    let h = s / 3600;
+    s %= 3600;
+    let m = s / 60;
+    let pl = |n: u64, w: &str| format!("{} {}{}", n, w, if n == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if d > 0 {
+        parts.push(pl(d, "day"));
+    }
+    if d > 0 || h > 0 {
+        parts.push(pl(h, "hour"));
+    }
+    parts.push(pl(m, "minute"));
+    format!("up {}", parts.join(", "))
+}
+
+fn fmt_time(sec: f64) -> String {
+    let sec = if sec < 0.0 { 0 } else { sec as u64 };
+    let (m, s) = (sec / 60, sec % 60);
+    let (h, m) = (m / 60, m % 60);
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{}:{:02}", m, s)
+    }
+}
+
+/// (percent, used GB, total GB)
+fn ram_info() -> (f32, f32, f32) {
+    unsafe {
+        let mut m: MEMORYSTATUSEX = mem::zeroed();
+        m.dwLength = mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 {
+            let gb = 1073741824.0_f64;
+            return (m.dwMemoryLoad as f32, ((m.ullTotalPhys - m.ullAvailPhys) as f64 / gb) as f32, (m.ullTotalPhys as f64 / gb) as f32);
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
+struct CpuMeter {
+    prev: Option<(u64, u64, u64)>,
+    value: f32,
+}
+
+impl CpuMeter {
+    fn new() -> Self {
+        CpuMeter { prev: None, value: 0.0 }
+    }
+
+    fn times() -> Option<(u64, u64, u64)> {
+        unsafe {
+            let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = (mem::zeroed(), mem::zeroed(), mem::zeroed());
+            if GetSystemTimes(&mut i, &mut k, &mut u) == 0 {
+                return None;
+            }
+            let f = |x: &FILETIME| ((x.dwHighDateTime as u64) << 32) | x.dwLowDateTime as u64;
+            Some((f(&i), f(&k), f(&u))) // idle, kernel (includes idle), user
+        }
+    }
+
+    fn read(&mut self) -> f32 {
+        let cur = Self::times();
+        if let (Some(c), Some(p)) = (cur, self.prev) {
+            let di = c.0.wrapping_sub(p.0);
+            let total = c.1.wrapping_sub(p.1) + c.2.wrapping_sub(p.2);
+            if total > 0 {
+                self.value = ((total.saturating_sub(di)) as f32 * 100.0 / total as f32).clamp(0.0, 100.0);
+            }
+        }
+        if cur.is_some() {
+            self.prev = cur;
+        }
+        self.value
+    }
+}
+
+// ----------------------------------------------------------------------------
+// FONTS (C:\Windows\Fonts) + glyph cache
+// ----------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FontId {
+    Ui = 0,
+    Semi = 1,
+    Bold = 2,
+    Mono = 3,
+    MonoB = 4,
+    Icons = 5,
+}
+
+#[derive(Clone, Copy)]
+enum Al {
+    L,
+    C,
+    R,
+}
+
+struct Glyph {
+    w: usize,
+    h: usize,
+    xmin: i32,
+    ymin: i32,
+    adv: f32,
+    bmp: Vec<u8>,
+}
+
+struct Fonts {
+    fonts: Vec<Font>,
+    has_icons: bool,
+    cache: HashMap<(u8, char, u32), Glyph>,
+}
+
+fn read_font(names: &[&str]) -> Option<Vec<u8>> {
+    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    for n in names {
+        if let Ok(b) = std::fs::read(format!("{}\\Fonts\\{}", win, n)) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn parse_font(b: Vec<u8>) -> Option<Font> {
+    Font::from_bytes(b, FontSettings::default()).ok()
+}
+
+impl Fonts {
+    fn load() -> Result<Fonts, String> {
+        let ui_bytes = read_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]).ok_or_else(|| "no UI font found in C:\\Windows\\Fonts".to_string())?;
+        let ui = parse_font(ui_bytes.clone()).ok_or_else(|| "could not parse the UI font".to_string())?;
+        let pick = |names: &[&str]| -> Font { read_font(names).and_then(parse_font).unwrap_or_else(|| parse_font(ui_bytes.clone()).unwrap()) };
+        let semi = pick(&["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf"]);
+        let bold = pick(&["segoeuib.ttf", "seguisb.ttf", "segoeui.ttf"]);
+        let mono = pick(&["consola.ttf", "segoeui.ttf"]);
+        let monob = pick(&["consolab.ttf", "consola.ttf", "segoeui.ttf"]);
+        let icons_opt = read_font(&["SegoeIcons.ttf", "segmdl2.ttf"]).and_then(parse_font);
+        let has_icons = icons_opt.is_some();
+        let icons = icons_opt.unwrap_or_else(|| parse_font(ui_bytes.clone()).unwrap());
+        Ok(Fonts { fonts: vec![ui, semi, bold, mono, monob, icons], has_icons, cache: HashMap::new() })
+    }
+
+    fn font(&self, id: FontId) -> &Font {
+        &self.fonts[id as usize]
+    }
+
+    fn glyph(&mut self, id: FontId, ch: char, px: f32) -> &Glyph {
+        let key = (id as u8, ch, (px * 8.0) as u32);
+        let font = &self.fonts[id as usize];
+        self.cache.entry(key).or_insert_with(|| {
+            let (m, bmp) = font.rasterize(ch, px);
+            Glyph { w: m.width, h: m.height, xmin: m.xmin, ymin: m.ymin, adv: m.advance_width, bmp }
+        })
+    }
+
+    /// width in logical px
+    fn width(&self, scale: f32, id: FontId, size: f32, s: &str) -> f32 {
+        let px = size * scale;
+        let font = self.font(id);
+        let w: f32 = s.chars().map(|c| font.metrics(c, px).advance_width).sum();
+        w / scale
+    }
+
+    fn elide(&self, scale: f32, id: FontId, size: f32, s: &str, max_w: f32) -> String {
+        if self.width(scale, id, size, s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let mut t = out.clone();
+            t.push(ch);
+            t.push('\u{2026}');
+            if self.width(scale, id, size, &t) > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('\u{2026}');
+        out
+    }
+
+    /// Draw `s` with its vertical centre at `yc` (logical px). `x` is the left/centre/right anchor.
+    fn draw(&mut self, cv: &mut Canvas, id: FontId, size: f32, x: f32, yc: f32, s: &str, col: Rgba, al: Al) {
+        if id == FontId::Icons && !self.has_icons {
+            return;
+        }
+        let px = size * cv.s;
+        let w = self.width(1.0, id, px, s);
+        let mut pen = match al {
+            Al::L => x * cv.s,
+            Al::C => x * cv.s - w / 2.0,
+            Al::R => x * cv.s - w,
+        };
+        let (asc, desc) = self.font(id).horizontal_line_metrics(px).map(|m| (m.ascent, m.descent)).unwrap_or((px * 0.8, -px * 0.2));
+        let baseline = yc * cv.s + (asc + desc) / 2.0;
+        let (pw, ph) = (cv.pm.width() as i32, cv.pm.height() as i32);
+        let clip = cv.clip;
+        let a_c = col[3] as f32 / 255.0;
+        let data = cv.pm.data_mut();
+        for ch in s.chars() {
+            let g = self.glyph(id, ch, px);
+            let gx = (pen + g.xmin as f32).round() as i32;
+            let gy = (baseline - g.ymin as f32 - g.h as f32).round() as i32;
+            for row in 0..g.h {
+                let py = gy + row as i32;
+                if py < 0 || py >= ph {
+                    continue;
+                }
+                if let Some(c) = clip {
+                    if py < c.1 || py >= c.3 {
+                        continue;
+                    }
+                }
+                for colx in 0..g.w {
+                    let pxl = gx + colx as i32;
+                    if pxl < 0 || pxl >= pw {
+                        continue;
+                    }
+                    if let Some(c) = clip {
+                        if pxl < c.0 || pxl >= c.2 {
+                            continue;
+                        }
+                    }
+                    let cov = g.bmp[row * g.w + colx] as f32 / 255.0 * a_c;
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let i = ((py * pw + pxl) * 4) as usize;
+                    let inv = 1.0 - cov;
+                    data[i] = (col[0] as f32 * cov + data[i] as f32 * inv) as u8;
+                    data[i + 1] = (col[1] as f32 * cov + data[i + 1] as f32 * inv) as u8;
+                    data[i + 2] = (col[2] as f32 * cov + data[i + 2] as f32 * inv) as u8;
+                    data[i + 3] = (255.0 * cov + data[i + 3] as f32 * inv) as u8;
+                }
+            }
+            pen += g.adv;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// CANVAS (tiny-skia; logical coordinates scaled by DPI; optional rectangular clip)
+// ----------------------------------------------------------------------------
+struct Canvas {
+    pm: Pixmap,
+    s: f32,
+    mask: Option<Mask>,
+    clip: Option<(i32, i32, i32, i32)>, // physical x0,y0,x1,y1
+}
+
+fn paint(c: Rgba) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color_rgba8(c[0], c[1], c[2], c[3]);
+    p.anti_alias = true;
+    p
+}
+
+fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let k = 0.5522847498 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+impl Canvas {
+    fn new(w: i32, h: i32, s: f32) -> Canvas {
+        Canvas { pm: Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("pixmap"), s, mask: None, clip: None }
+    }
+
+    fn clear(&mut self) {
+        self.pm.fill(Color::TRANSPARENT);
+    }
+
+    /// Clip all following drawing to a logical rectangle.
+    fn set_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let s = self.s;
+        let (x0, y0, x1, y1) = ((x * s) as i32, (y * s) as i32, ((x + w) * s) as i32, ((y + h) * s) as i32);
+        self.clip = Some((x0, y0, x1, y1));
+        if let Some(mut m) = Mask::new(self.pm.width(), self.pm.height()) {
+            if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, 0.0) {
+                m.fill_path(&p, FillRule::Winding, false, Transform::identity());
+                self.mask = Some(m);
+                return;
+            }
+        }
+        self.mask = None;
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+        self.mask = None;
+    }
+
+    fn stroke_style(&self, width: f32) -> Stroke {
+        Stroke { width: width * self.s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() }
+    }
+
+    fn fill(&mut self, p: &Path, c: Rgba) {
+        self.pm.fill_path(p, &paint(c), FillRule::Winding, Transform::identity(), self.mask.as_ref());
+    }
+
+    fn stroke(&mut self, p: &Path, c: Rgba, width: f32) {
+        let st = self.stroke_style(width);
+        self.pm.stroke_path(p, &paint(c), &st, Transform::identity(), self.mask.as_ref());
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+        let s = self.s;
+        if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, 0.0) {
+            self.fill(&p, c);
+        }
+    }
+
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        let s = self.s;
+        if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, r * s) {
+            self.fill(&p, c);
+        }
+    }
+
+    fn rrect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
+        let s = self.s;
+        if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, r * s) {
+            self.stroke(&p, c, width);
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
+        let s = self.s;
+        if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, r * s) {
+            self.fill(&p, c);
+        }
+    }
+
+    fn circle_stroke(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: Rgba) {
+        let s = self.s;
+        if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, r * s) {
+            self.stroke(&p, c, width);
+        }
+    }
+
+    /// Arc from `start_deg` sweeping clockwise by `sweep_deg` (0 = 3 o'clock, -90 = 12 o'clock).
+    fn arc(&mut self, cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, width: f32, c: Rgba) {
+        let s = self.s;
+        let steps = ((sweep_deg.abs() / 4.0) as usize).max(2);
+        let mut pb = PathBuilder::new();
+        for i in 0..=steps {
+            let a = (start_deg + sweep_deg * i as f32 / steps as f32).to_radians();
+            let (x, y) = ((cx + r * a.cos()) * s, (cy + r * a.sin()) * s);
+            if i == 0 {
+                pb.move_to(x, y);
+            } else {
+                pb.line_to(x, y);
+            }
+        }
+        if let Some(p) = pb.finish() {
+            self.stroke(&p, c, width);
+        }
+    }
+
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        let s = self.s;
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0 * s, y0 * s);
+        pb.line_to(x1 * s, y1 * s);
+        if let Some(p) = pb.finish() {
+            self.stroke(&p, c, width);
+        }
+    }
+
+    /// Draw a pre-rendered pixmap with its top-left at logical (x, y).
+    fn blit(&mut self, src: &Pixmap, x: f32, y: f32) {
+        let (px, py) = ((x * self.s).round() as i32, (y * self.s).round() as i32);
+        self.pm.draw_pixmap(px, py, src.as_ref(), &PixmapPaint::default(), Transform::identity(), self.mask.as_ref());
+    }
+}
+
+/// Copy a physical-pixel region from `src` into `dst` (same dimensions).
+fn copy_region(dst: &mut Pixmap, src: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let w = dst.width() as i32;
+    let h = dst.height() as i32;
+    if src.width() as i32 != w || src.height() as i32 != h {
+        return;
+    }
+    let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(w), y1.min(h));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sd = src.data();
+    let dd = dst.data_mut();
+    for y in y0..y1 {
+        let a = ((y * w + x0) * 4) as usize;
+        let b = ((y * w + x1) * 4) as usize;
+        dd[a..b].copy_from_slice(&sd[a..b]);
+    }
+}
+
+/// Square thumbnail -> circle / rounded square (alpha-masked) pixmap of `d` physical px.
+fn mask_art(src: &Pixmap, d: u32, radius_phys: Option<f32>) -> Option<Pixmap> {
+    let mut out = Pixmap::new(d, d)?;
+    let mut mask = Mask::new(d, d)?;
+    let df = d as f32;
+    let path = match radius_phys {
+        None => PathBuilder::from_circle(df / 2.0, df / 2.0, df / 2.0)?,
+        Some(r) => rrect_path(0.0, 0.0, df, df, r)?,
+    };
+    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
+    let tf = Transform::from_scale(df / src.width() as f32, df / src.height() as f32);
+    out.draw_pixmap(0, 0, src.as_ref(), &paint, tf, Some(&mask));
+    Some(out)
+}
+
+// ----------------------------------------------------------------------------
+// LAYERED-WINDOW SURFACE (32-bit premultiplied DIB -> UpdateLayeredWindow)
+// ----------------------------------------------------------------------------
+struct Surface {
+    w: i32,
+    h: i32,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Surface {
+    fn new(w: i32, h: i32) -> Surface {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = mem::zeroed();
+            bi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h; // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let old = SelectObject(dc, bmp as HGDIOBJ);
+            ReleaseDC(null_mut(), screen);
+            if bits.is_null() {
+                log("CreateDIBSection failed");
+            }
+            Surface { w, h, dc, bmp, old, bits: bits as *mut u8 }
+        }
+    }
+
+    /// RGBA (premultiplied) -> BGRA (premultiplied); only rows y0..y1.
+    fn upload_rows(&mut self, pm: &Pixmap, y0: i32, y1: i32) {
+        if self.bits.is_null() || pm.width() as i32 != self.w || pm.height() as i32 != self.h {
+            return;
+        }
+        let (y0, y1) = (y0.max(0), y1.min(self.h));
+        if y1 <= y0 {
+            return;
+        }
+        let stride = (self.w * 4) as usize;
+        let n = stride * (y1 - y0) as usize;
+        let off = stride * y0 as usize;
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits.add(off), n) };
+        let src = &pm.data()[off..off + n];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+
+    fn upload(&mut self, pm: &Pixmap) {
+        let h = self.h;
+        self.upload_rows(pm, 0, h);
+    }
+
+    /// Show the top-left (w x h) region of the surface at screen position (x, y).
+    fn present(&self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32, alpha: u8) {
+        unsafe {
+            let pt = POINT { x, y };
+            let sz = SIZE { cx: w.min(self.w).max(1), cy: h.min(self.h).max(1) };
+            let src = POINT { x: 0, y: 0 };
+            let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+            if UpdateLayeredWindow(hwnd, null_mut(), &pt, &sz, self.dc, &src, 0, &bf, ULW_ALPHA) == 0 {
+                log(&format!("UpdateLayeredWindow failed, err={}", GetLastError()));
+            }
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp as HGDIOBJ);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WIN32 HELPERS
+// ----------------------------------------------------------------------------
+fn work_area() -> RECT {
+    unsafe {
+        let mut r: RECT = mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as *mut c_void, 0);
+        r
+    }
+}
+
+fn find_window(class: &str) -> HWND {
+    unsafe { FindWindowW(wide(class).as_ptr(), null()) }
+}
+
+fn tray_windows() -> (HWND, HWND) {
+    unsafe {
+        let tray = find_window("Shell_TrayWnd");
+        let notify = if tray.is_null() { null_mut() } else { FindWindowExW(tray, null_mut(), wide("TrayNotifyWnd").as_ptr(), null()) };
+        (tray, notify)
+    }
+}
+
+fn get_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut r: RECT = mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) != 0 {
+            Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+/// True if a non-tool window covers the whole monitor that hosts the taskbar.
+fn is_fullscreen_active() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 64);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if name == "Progman" || name == "WorkerW" {
+                return false;
+            }
+        }
+        let (tray, _) = tray_windows();
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !tray.is_null() && mon != MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) {
+            return false;
+        }
+        let mut mi: MONITORINFO = mem::zeroed();
+        mi.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        let mut r: RECT = mem::zeroed();
+        if GetMonitorInfoW(mon, &mut mi) != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+            let m = mi.rcMonitor;
+            if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if style & WS_EX_TOOLWINDOW == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Keep an overlay above the taskbar: owned by it + topmost.
+fn raise_overlay(hwnd: HWND) {
+    unsafe {
+        let (tray, _) = tray_windows();
+        if OWNER_TRICK && !tray.is_null() && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != tray as isize {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tray as isize);
+        }
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+fn apply_overlay_styles(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize);
+    }
+}
+
+// Global low-level mouse hook = the single source of mouse input for every overlay window.
+// Windows does not reliably deliver hover/clicks to near-transparent layered windows, so we
+// hit-test our own windows' rectangles here and post the events to the main window instead.
+// Mouse message numbers are defined here so the build never depends on which windows-sys module exports them.
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+
+const Z: AtomicI32 = AtomicI32::new(0);
+static HIT_RECTS: [AtomicI32; 20] = [Z; 20]; // 5 targets x (l, t, r, b); r <= l means "not shown"
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static CUR_TARGET: AtomicI32 = AtomicI32::new(-1);
+static LAST_MOVE_MS: AtomicU32 = AtomicU32::new(0);
+static SWALLOW_L: AtomicBool = AtomicBool::new(false);
+static SWALLOW_R: AtomicBool = AtomicBool::new(false);
+
+const T_PILL: usize = 0;
+const T_POPUP: usize = 1;
+const T_QUIT: usize = 2;
+const T_DOCK: usize = 3;
+const T_PANEL: usize = 4;
+const WM_APP_MOUSE: u32 = WM_APP + 3;
+const MK_MOVE: usize = 1;
+const MK_LEAVE: usize = 2;
+const MK_LDOWN: usize = 3;
+const MK_LUP: usize = 4;
+const MK_RDOWN: usize = 5;
+const MK_RUP: usize = 6;
+const MK_WHEEL: usize = 7;
+
+fn set_hit_rect(t: usize, l: i32, tp: i32, r: i32, b: i32) {
+    HIT_RECTS[t * 4].store(l, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 1].store(tp, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 2].store(r, Ordering::Relaxed);
+    HIT_RECTS[t * 4 + 3].store(b, Ordering::Relaxed);
+}
+
+fn clear_hit_rect(t: usize) {
+    set_hit_rect(t, 0, 0, 0, 0);
+}
+
+// popups keep their old indices: 0 = media popup, 1 = quit popup, 2 = dashboard
+fn set_pop_rect(i: usize, l: i32, t: i32, r: i32, b: i32) {
+    set_hit_rect([T_POPUP, T_QUIT, T_PANEL][i], l, t, r, b);
+}
+
+fn clear_pop_rect(i: usize) {
+    clear_hit_rect([T_POPUP, T_QUIT, T_PANEL][i]);
+}
+
+fn hit_rect(t: usize) -> (i32, i32, i32, i32) {
+    (
+        HIT_RECTS[t * 4].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 1].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 2].load(Ordering::Relaxed),
+        HIT_RECTS[t * 4 + 3].load(Ordering::Relaxed),
+    )
+}
+
+fn rect_open(r: (i32, i32, i32, i32)) -> bool {
+    r.2 > r.0 && r.3 > r.1
+}
+
+fn point_in(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    rect_open(r) && x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+}
+
+/// Which of our windows is under the cursor (topmost first), or -1.
+fn hit_target(x: i32, y: i32) -> i32 {
+    for t in [T_POPUP, T_QUIT, T_PANEL, T_PILL, T_DOCK] {
+        if point_in(hit_rect(t), x, y) {
+            return t as i32;
+        }
+    }
+    -1
+}
+
+fn post_mouse(target: i32, kind: usize, delta: i16, x: i32, y: i32) {
+    let wp = ((target as usize) & 0xFF) | (kind << 8) | ((delta as u16 as usize) << 16);
+    let lp = (((y as i64) << 32) | (x as u32 as i64)) as isize;
+    unsafe {
+        PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_MOUSE, wp, lp);
+    }
+}
+
+unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let info = &*(lp as *const MSLLHOOKSTRUCT);
+        let (x, y) = (info.pt.x, info.pt.y);
+        let msg = wp as u32;
+        if msg == WM_MOUSEMOVE {
+            let now_ms = (GetTickCount64() & 0xFFFF_FFFF) as u32;
+            let t = hit_target(x, y);
+            let cur = CUR_TARGET.load(Ordering::Relaxed);
+            if t != cur {
+                if cur >= 0 {
+                    post_mouse(cur, MK_LEAVE, 0, x, y);
+                }
+                CUR_TARGET.store(t, Ordering::Relaxed);
+                if t >= 0 {
+                    LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
+                    post_mouse(t, MK_MOVE, 0, x, y);
+                }
+            } else if t >= 0 {
+                // while over one of our windows: moves at ~60 Hz for hover effects
+                let last = LAST_MOVE_MS.load(Ordering::Relaxed);
+                if now_ms.wrapping_sub(last) >= 15 {
+                    LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
+                    post_mouse(t, MK_MOVE, 0, x, y);
+                }
+            }
+        } else if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+            // a click outside an open popup closes it (posted first so toggling works)
+            for (i, tgt) in [(0usize, T_POPUP), (1usize, T_QUIT), (2usize, T_PANEL)] {
+                let r = hit_rect(tgt);
+                if rect_open(r) && !point_in(r, x, y) {
+                    PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_OUTSIDE, i, 0);
+                }
+            }
+            let t = hit_target(x, y);
+            if t >= 0 {
+                let left = msg == WM_LBUTTONDOWN;
+                if left {
+                    SWALLOW_L.store(true, Ordering::Relaxed);
+                } else {
+                    SWALLOW_R.store(true, Ordering::Relaxed);
+                }
+                post_mouse(t, if left { MK_LDOWN } else { MK_RDOWN }, 0, x, y);
+                return 1; // our window consumed the click: don't pass it to the app underneath
+            }
+        } else if msg == WM_LBUTTONUP || msg == WM_RBUTTONUP {
+            let left = msg == WM_LBUTTONUP;
+            let flag = if left { &SWALLOW_L } else { &SWALLOW_R };
+            if flag.swap(false, Ordering::Relaxed) {
+                post_mouse(hit_target(x, y), if left { MK_LUP } else { MK_RUP }, 0, x, y);
+                return 1;
+            }
+        } else if msg == WM_MOUSEWHEEL {
+            let t = hit_target(x, y);
+            if t == T_PANEL as i32 {
+                let delta = (info.mouseData >> 16) as u16 as i16;
+                post_mouse(t, MK_WHEEL, delta, x, y);
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, _ev: u32, _hwnd: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
+    PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_TOP, 0, 0);
+}
+
+// ============================================================================
+// BACKENDS
+// ============================================================================
+
+// ---- thumbnails ------------------------------------------------------------
+struct Thumb {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>, // straight alpha
+}
+
+/// Decode an image, centre-crop to a square, resize to `target` x `target`.
+fn decode_thumb(bytes: &[u8], target: u32) -> Option<Thumb> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let side = w.min(h);
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    let mut sq = image::RgbaImage::new(side, side);
+    for y in 0..side {
+        for x in 0..side {
+            sq.put_pixel(x, y, *img.get_pixel(x0 + x, y0 + y));
+        }
+    }
+    let r = image::imageops::resize(&sq, target, target, image::imageops::FilterType::Triangle);
+    Some(Thumb { w: target, h: target, rgba: r.into_raw() })
+}
+
+fn thumb_to_pixmap(t: &Thumb) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(t.w, t.h)?;
+    let dst = pm.data_mut();
+    if dst.len() != t.rgba.len() {
+        return None;
+    }
+    for (d, s) in dst.chunks_exact_mut(4).zip(t.rgba.chunks_exact(4)) {
+        let a = s[3] as u32;
+        d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
+        d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
+        d[2] = ((s[2] as u32 * a + 127) / 255) as u8;
+        d[3] = s[3];
+    }
+    Some(pm)
+}
+
+// ---- media session (GSMTC) ---------------------------------------------------
+#[derive(Clone)]
+struct MediaState {
+    has_session: bool,
+    title: String,
+    artist: String,
+    playing: bool,
+    thumb: Option<Arc<Thumb>>,
+    position: f64,
+    duration: f64,
+    pos_at: Instant,
+    rate: f64,
+    source: String,
+}
+
+impl MediaState {
+    fn empty() -> MediaState {
+        MediaState {
+            has_session: false,
+            title: String::new(),
+            artist: String::new(),
+            playing: false,
+            thumb: None,
+            position: 0.0,
+            duration: 0.0,
+            pos_at: Instant::now(),
+            rate: 1.0,
+            source: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaCmd {
+    Prev,
+    Toggle,
+    Next,
+}
+
+struct MediaHandle {
+    state: Arc<Mutex<MediaState>>,
+    tx: mpsc::Sender<MediaCmd>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MediaHandle {
+    fn state(&self) -> MediaState {
+        match self.state.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => MediaState::empty(),
+        }
+    }
+
+    fn command(&self, c: MediaCmd) {
+        let _ = self.tx.send(c);
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_media() -> MediaHandle {
+    let state = Arc::new(Mutex::new(MediaState::empty()));
+    let (tx, rx) = mpsc::channel::<MediaCmd>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (s2, st2) = (state.clone(), stop.clone());
+    std::thread::spawn(move || media_thread(s2, rx, st2));
+    MediaHandle { state, tx, stop }
+}
+
+fn pretty_source(aumid: &str) -> String {
+    let mut s = aumid.trim().rsplit('!').next().unwrap_or("").to_string();
+    if s.to_lowercase().ends_with(".exe") {
+        s.truncate(s.len() - 4);
+    }
+    if let Some(i) = s.rfind('.') {
+        s = s[i + 1..].to_string();
+    }
+    if let Some(i) = s.find('_') {
+        s.truncate(i);
+    }
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn filetime_now() -> i64 {
+    unsafe {
+        let mut ft: FILETIME = mem::zeroed();
+        GetSystemTimeAsFileTime(&mut ft);
+        (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+    }
+}
+
+fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Arc<Thumb>> {
+    use windows::core::Interface;
+    use windows::Storage::Streams::{DataReader, IInputStream};
+    let reference = props.Thumbnail().ok()?;
+    let stream = reference.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()? as u32;
+    if size == 0 {
+        return None;
+    }
+    let input: IInputStream = stream.cast().ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    // LoadAsync returns a DataReaderLoadOperation; view it as IAsyncOperation<u32> to block on it
+    let load: windows::Foundation::IAsyncOperation<u32> = reader.LoadAsync(size).ok()?.cast().ok()?;
+    load.get().ok()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    decode_thumb(&buf, 256).map(Arc::new)
+}
+
+fn poll_session(
+    s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+    key: &mut Option<(String, String)>,
+    thumb: &mut Option<Arc<Thumb>>,
+    attempts: &mut u32,
+) -> windows::core::Result<MediaState> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    let props = s.TryGetMediaPropertiesAsync()?.get()?;
+    let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
+    let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
+
+    // only (re)read the thumbnail when the track changes; retry a few times because apps
+    // often publish artwork slightly after the title
+    let k = (title.clone(), artist.clone());
+    if key.as_ref() != Some(&k) {
+        *key = Some(k);
+        *thumb = None;
+        *attempts = 0;
+    }
+    if thumb.is_none() && *attempts < 6 {
+        *attempts += 1;
+        *thumb = read_thumbnail(&props);
+    }
+
+    let info = s.GetPlaybackInfo()?;
+    let playing = info.PlaybackStatus()? == Status::Playing;
+    let mut rate = info.PlaybackRate().and_then(|r| r.Value()).unwrap_or(1.0);
+    if rate == 0.0 {
+        rate = 1.0;
+    }
+
+    let (mut position, mut duration) = (0.0f64, 0.0f64);
+    if let Ok(tl) = s.GetTimelineProperties() {
+        let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
+        let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
+        let pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
+        duration = (end - start).max(0.0);
+        position = (pos - start).max(0.0);
+        if playing && duration > 0.0 {
+            if let Ok(lu) = tl.LastUpdatedTime() {
+                let age = (filetime_now() - lu.UniversalTime) as f64 / 1e7;
+                if age > 0.0 && age < 86400.0 {
+                    position += age * rate;
+                }
+            }
+        }
+        if duration > 0.0 {
+            position = position.min(duration);
+        }
+    }
+    let source = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    Ok(MediaState { has_session: true, title, artist, playing, thumb: thumb.clone(), position, duration, pos_at: Instant::now(), rate, source })
+}
+
+fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager, cmd: MediaCmd) {
+    if let Ok(s) = mgr.GetCurrentSession() {
+        let r = match cmd {
+            MediaCmd::Prev => s.TrySkipPreviousAsync().and_then(|a| a.get()),
+            MediaCmd::Next => s.TrySkipNextAsync().and_then(|a| a.get()),
+            MediaCmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
+        };
+        if let Err(e) = r {
+            log(&format!("media command failed: {}", e));
+        }
+    }
+}
+
+fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, stop: Arc<AtomicBool>) {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+    let mgr = match Manager::RequestAsync().and_then(|a| a.get()) {
+        Ok(m) => m,
+        Err(e) => {
+            log(&format!("could not get media session manager: {}", e));
+            return;
+        }
+    };
+    let mut key: Option<(String, String)> = None;
+    let mut thumb: Option<Arc<Thumb>> = None;
+    let mut attempts = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let mut delay = MEDIA_POLL_IDLE;
+        match mgr.GetCurrentSession() {
+            Err(_) => {
+                key = None;
+                thumb = None;
+                attempts = 0;
+                if let Ok(mut g) = state.lock() {
+                    *g = MediaState::empty();
+                }
+            }
+            Ok(s) => match poll_session(&s, &mut key, &mut thumb, &mut attempts) {
+                Ok(ms) => {
+                    if let Ok(mut g) = state.lock() {
+                        *g = ms;
+                    }
+                    delay = MEDIA_POLL_ACTIVE;
+                }
+                Err(e) => log(&format!("media poll failed: {}", e)),
+            },
+        }
+        // wait for the next poll; a command wakes us early (and triggers a refresh)
+        let deadline = Instant::now() + Duration::from_secs_f64(delay);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(cmd) => {
+                    run_media_cmd(&mgr, cmd);
+                    std::thread::sleep(Duration::from_millis(250));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+// ---- audio loopback + FFT ------------------------------------------------------
+struct AudioOut {
+    target: [f32; NUM_BARS],
+    vu: f32,
+    last_data: Option<Instant>,
+}
+
+struct AudioHandle {
+    out: Arc<Mutex<AudioOut>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl AudioHandle {
+    /// (target bars, vu, fresh)
+    fn read(&self) -> ([f32; NUM_BARS], f32, bool) {
+        match self.out.lock() {
+            Ok(g) => {
+                let fresh = g.last_data.map(|t| t.elapsed() < Duration::from_millis(150)).unwrap_or(false);
+                (g.target, g.vu, fresh)
+            }
+            Err(_) => ([0.0; NUM_BARS], 0.0, false),
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_audio() -> AudioHandle {
+    let out = Arc::new(Mutex::new(AudioOut { target: [0.0; NUM_BARS], vu: 0.0, last_data: None }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (o2, s2) = (out.clone(), stop.clone());
+    std::thread::spawn(move || audio_thread(o2, s2));
+    AudioHandle { out, stop }
+}
+
+fn sleep_interruptible(stop: &AtomicBool, secs: f64) {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    while !stop.load(Ordering::Relaxed) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct AudioProc {
+    out: Arc<Mutex<AudioOut>>,
+    channels: usize,
+    buf: Vec<f32>,
+    window: Vec<f32>,
+    ranges: Vec<(usize, usize)>,
+    eq: [f32; NUM_BARS],
+    fft: Arc<dyn rustfft::Fft<f32>>,
+    scratch: Vec<rustfft::num_complex::Complex<f32>>,
+    peak: f32,
+    decay: f32,
+}
+
+impl AudioProc {
+    fn new(rate: f32, channels: usize, out: Arc<Mutex<AudioOut>>) -> AudioProc {
+        let mut planner = rustfft::FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(BLOCK);
+        let window: Vec<f32> = (0..BLOCK).map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / (BLOCK as f32 - 1.0)).cos()).collect();
+
+        // frequency ranges per bar (smoothstep-warped, like the Python version)
+        let top = FREQ_MAX.min(rate / 2.0 - 1.0);
+        let bins: Vec<f32> = (0..=BLOCK / 2).map(|k| k as f32 * rate / BLOCK as f32).collect();
+        let edge = |i: usize| -> f32 {
+            let lin = i as f32 / NUM_BARS as f32;
+            let warped = lin * lin * (3.0 - 2.0 * lin);
+            FREQ_MIN + (top - FREQ_MIN) * warped
+        };
+        let mut ranges = Vec::with_capacity(NUM_BARS);
+        let mut last_hi = 0usize;
+        for i in 0..NUM_BARS {
+            let (e0, e1) = (edge(i), edge(i + 1));
+            let lo = bins.partition_point(|&b| b < e0).max(last_hi);
+            let hi = bins.partition_point(|&b| b < e1).max(lo + 1);
+            ranges.push((lo, hi));
+            last_hi = hi;
+        }
+
+        // EQ curve resampled to NUM_BARS
+        let base = [1.0f32, 1.3, 1.8, 2.2, 2.5, 2.8, 3.2, 4.5, 5.5, 6.5];
+        let mut eq = [1.0f32; NUM_BARS];
+        for (i, e) in eq.iter_mut().enumerate() {
+            let x = i as f32 / (NUM_BARS - 1) as f32 * (base.len() - 1) as f32;
+            let i0 = x.floor() as usize;
+            let i1 = (i0 + 1).min(base.len() - 1);
+            let f = x - i0 as f32;
+            *e = base[i0] * (1.0 - f) + base[i1] * f;
+        }
+        let decay = 0.5f32.powf(BLOCK as f32 / rate / AUTO_GAIN_HALF_LIFE.max(0.1));
+        AudioProc {
+            out,
+            channels: channels.max(1),
+            buf: Vec::with_capacity(BLOCK * 2),
+            window,
+            ranges,
+            eq,
+            fft,
+            scratch: vec![rustfft::num_complex::Complex::new(0.0, 0.0); BLOCK],
+            peak: MIN_PEAK,
+            decay,
+        }
+    }
+
+    fn push_f32(&mut self, d: &[f32]) {
+        for frame in d.chunks(self.channels) {
+            let m: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
+            self.buf.push(m);
+        }
+        self.drain();
+    }
+
+    fn push_i16(&mut self, d: &[i16]) {
+        for frame in d.chunks(self.channels) {
+            let m: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / frame.len() as f32;
+            self.buf.push(m);
+        }
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        while self.buf.len() >= BLOCK {
+            self.process();
+            self.buf.drain(..BLOCK);
+        }
+    }
+
+    fn process(&mut self) {
+        for i in 0..BLOCK {
+            self.scratch[i] = rustfft::num_complex::Complex::new(self.buf[i] * self.window[i], 0.0);
+        }
+        self.fft.process(&mut self.scratch);
+        let norm = BLOCK as f32 / 2.0;
+        let nb = BLOCK / 2 + 1;
+        let mut levels = [0f32; NUM_BARS];
+        for (i, &(lo, hi)) in self.ranges.iter().enumerate() {
+            let hi = hi.min(nb);
+            let lo = lo.min(hi.saturating_sub(1));
+            let (mut sum, mut mx) = (0.0f32, 0.0f32);
+            for k in lo..hi {
+                let m = self.scratch[k].norm() / norm;
+                sum += m;
+                if m > mx {
+                    mx = m;
+                }
+            }
+            let cnt = (hi - lo).max(1) as f32;
+            levels[i] = ((sum / cnt) * 0.2 + mx * 0.8) * self.eq[i];
+        }
+        let frame_max = levels.iter().cloned().fold(0.0f32, f32::max);
+        let gate = if AUTO_GAIN { NOISE_GATE } else { 1e-4 };
+        let mut target = [0f32; NUM_BARS];
+        let mut vu = 0.0f32;
+        if frame_max >= gate {
+            if AUTO_GAIN {
+                // instant attack, time-based release, floored at MIN_PEAK
+                self.peak = frame_max.max(self.peak * self.decay).max(MIN_PEAK);
+                for i in 0..NUM_BARS {
+                    target[i] = ((levels[i] / self.peak).powf(0.45) * (SENSITIVITY / 50.0)).clamp(0.0, 1.0);
+                }
+            } else {
+                for i in 0..NUM_BARS {
+                    let db = 20.0 * (levels[i] + 1e-9).log10();
+                    target[i] = (((db + 75.0) / 55.0) * (SENSITIVITY / 50.0)).clamp(0.0, 1.0);
+                }
+            }
+            vu = target.iter().sum::<f32>() / NUM_BARS as f32;
+        }
+        if let Ok(mut o) = self.out.lock() {
+            o.target = target;
+            o.vu = vu;
+            o.last_data = Some(Instant::now());
+        }
+    }
+}
+
+fn run_capture(out: &Arc<Mutex<AudioOut>>, stop: &Arc<AtomicBool>) -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or_else(|| "no default output device".to_string())?;
+    let out_name = device.name().unwrap_or_default();
+    let cfg = device.default_output_config().map_err(|e| e.to_string())?;
+    let channels = cfg.channels() as usize;
+    let rate = cfg.sample_rate().0 as f32;
+    let fmt = cfg.sample_format();
+    let stream_cfg: cpal::StreamConfig = cfg.into();
+    let mut proc = AudioProc::new(rate, channels, out.clone());
+    let err_fn = |e: cpal::StreamError| log(&format!("audio stream error: {}", e));
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => device.build_input_stream(&stream_cfg, move |d: &[f32], _: &cpal::InputCallbackInfo| proc.push_f32(d), err_fn, None),
+        cpal::SampleFormat::I16 => device.build_input_stream(&stream_cfg, move |d: &[i16], _: &cpal::InputCallbackInfo| proc.push_i16(d), err_fn, None),
+        other => return Err(format!("unsupported sample format {:?}", other)),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    log(&format!("audio capture started on '{}' ({} ch, {} Hz)", out_name, channels, rate));
+    loop {
+        let end = Instant::now() + Duration::from_secs_f64(DEVICE_CHECK_SECONDS);
+        while Instant::now() < end {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let current = host.default_output_device().and_then(|d| d.name().ok()).unwrap_or_else(|| out_name.clone());
+        if current != out_name {
+            log(&format!("default output changed ('{}' -> '{}'); restarting capture", out_name, current));
+            return Ok(());
+        }
+    }
+}
+
+fn audio_thread(out: Arc<Mutex<AudioOut>>, stop: Arc<AtomicBool>) {
+    let mut fails = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let mut delay = 0.5f64;
+        match run_capture(&out, &stop) {
+            Ok(()) => fails = 0,
+            Err(e) => {
+                fails += 1;
+                if fails == 1 {
+                    log(&format!("audio capture failed - will retry with backoff: {}", e));
+                }
+                delay = (3.0 * fails as f64).min(30.0);
+            }
+        }
+        sleep_interruptible(&stop, delay);
+    }
+}
+
+// ---- weather (Open-Meteo, background thread, cached) -----------------------------
+#[derive(Clone)]
+struct Weather {
+    temp: f64,
+    feels: f64,
+    code: i64,
+    is_day: bool,
+    hi: f64,
+    lo: f64,
+}
+
+struct WeatherShared {
+    data: Option<Weather>,
+    ver: u32,
+    failed: bool,
+    busy: bool,
+    next: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Wx {
+    Clear,
+    PartlyCloudy,
+    Cloudy,
+    Fog,
+    Rain,
+    Snow,
+    Thunder,
+    Unknown,
+}
+
+fn wmo_info(code: i64) -> (Wx, &'static str) {
+    match code {
+        0 => (Wx::Clear, "Clear sky"),
+        1 => (Wx::Clear, "Mainly clear"),
+        2 => (Wx::PartlyCloudy, "Partly cloudy"),
+        3 => (Wx::Cloudy, "Overcast"),
+        45 | 48 => (Wx::Fog, "Fog"),
+        51 | 53 => (Wx::Rain, "Drizzle"),
+        55 => (Wx::Rain, "Heavy drizzle"),
+        61 => (Wx::Rain, "Light rain"),
+        63 | 80 | 81 => (Wx::Rain, "Rain"),
+        65 | 82 => (Wx::Rain, "Heavy rain"),
+        71 | 73 | 77 | 85 => (Wx::Snow, "Snow"),
+        75 | 86 => (Wx::Snow, "Heavy snow"),
+        95 | 96 | 99 => (Wx::Thunder, "Thunderstorm"),
+        _ => (Wx::Unknown, "Unknown"),
+    }
+}
+
+fn fetch_weather() -> Result<Weather, String> {
+    let unit = if WEATHER_FAHRENHEIT { "fahrenheit" } else { "celsius" };
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1&temperature_unit={}",
+        WEATHER_LAT, WEATHER_LON, unit
+    );
+    let v: serde_json::Value = ureq::get(&url)
+        .timeout(Duration::from_secs(8))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let cur = &v["current"];
+    let day = &v["daily"];
+    Ok(Weather {
+        temp: cur["temperature_2m"].as_f64().ok_or("no temperature")?,
+        feels: cur["apparent_temperature"].as_f64().unwrap_or(0.0),
+        code: cur["weather_code"].as_i64().unwrap_or(-1),
+        is_day: cur["is_day"].as_i64().unwrap_or(1) != 0,
+        hi: day["temperature_2m_max"][0].as_f64().unwrap_or(0.0),
+        lo: day["temperature_2m_min"][0].as_f64().unwrap_or(0.0),
+    })
+}
+
+fn weather_refresh(sh: &Arc<Mutex<WeatherShared>>) {
+    {
+        let mut g = match sh.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if g.busy || Instant::now() < g.next {
+            return;
+        }
+        g.busy = true;
+    }
+    let sh2 = sh.clone();
+    std::thread::spawn(move || {
+        let r = fetch_weather();
+        if let Ok(mut g) = sh2.lock() {
+            match r {
+                Ok(w) => {
+                    g.data = Some(w);
+                    g.ver += 1;
+                    g.failed = false;
+                    g.next = Instant::now() + WEATHER_REFRESH;
+                }
+                Err(e) => {
+                    log(&format!("weather fetch failed: {}", e));
+                    g.failed = true;
+                    g.next = Instant::now() + Duration::from_secs(60);
+                }
+            }
+            g.busy = false;
+        }
+    });
+}
+
+// ---- account picture (profile avatar) --------------------------------------------
+struct AvatarShared {
+    thumb: Option<Thumb>,
+    done: bool,
+}
+
+fn spawn_avatar(sh: Arc<Mutex<AvatarShared>>) {
+    std::thread::spawn(move || {
+        let t = find_account_picture().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_thumb(&b, 256));
+        if let Ok(mut g) = sh.lock() {
+            g.thumb = t;
+            g.done = true;
+        }
+    });
+}
+
+fn find_account_picture() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).creation_flags(0x0800_0000).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    let sid = s.trim().split(',').nth(1)?.trim().trim_matches('"').to_string();
+    let key = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{}", sid);
+    for name in ["Image448", "Image240", "Image192", "Image96"] {
+        if let Some(p) = reg_string(HKEY_LOCAL_MACHINE, &key, name) {
+            if std::path::Path::new(&p).exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+// ---- window list / focus / icons ---------------------------------------------------
+#[derive(Clone, PartialEq)]
+struct WinInfo {
+    hwnd: isize,
+    title: String,
+    exe: String,
+}
+
+fn window_exe(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return String::new();
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut len: u32 = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok != 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let out = &mut *(lp as *mut Vec<WinInfo>);
+    if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+        return 1;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 {
+        return 1;
+    }
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut c_void, 4);
+    if cloaked != 0 {
+        return 1;
+    }
+    let n = GetWindowTextLengthW(hwnd);
+    if n <= 0 {
+        return 1;
+    }
+    let mut buf = vec![0u16; n as usize + 1];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), n + 1);
+    if got <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&buf[..got as usize]).trim().to_string();
+    if title.is_empty() || title == "Program Manager" {
+        return 1;
+    }
+    out.push(WinInfo { hwnd: hwnd as isize, title, exe: window_exe(hwnd) });
+    1
+}
+
+fn list_app_windows() -> Vec<WinInfo> {
+    let mut v: Vec<WinInfo> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut v as *mut Vec<WinInfo> as LPARAM);
+    }
+    v
+}
+
+fn focus_window(hwnd: isize) {
+    unsafe {
+        let h = hwnd as HWND;
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        keybd_event(VK_MENU as u8, 0, 0, 0); // tap ALT so Windows lets us take the foreground
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+        SetForegroundWindow(h);
+    }
+}
+
+/// Draw an HICON onto an opaque `bg` square (32x32) and return it as a pixmap.
+fn render_icon_on(hicon: HICON, bg: Rgba) -> Option<Pixmap> {
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let mut bi: BITMAPINFO = mem::zeroed();
+        bi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = 32;
+        bi.bmiHeader.biHeight = -32;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), screen);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp as HGDIOBJ);
+        let px = std::slice::from_raw_parts_mut(bits as *mut u8, 32 * 32 * 4);
+        for p in px.chunks_exact_mut(4) {
+            p[0] = bg[2];
+            p[1] = bg[1];
+            p[2] = bg[0];
+            p[3] = 255;
+        }
+        DrawIconEx(dc, 0, 0, hicon, 32, 32, 0, null_mut(), DI_NORMAL);
+        let pm = Pixmap::new(32, 32).map(|mut pm| {
+            for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            pm
+        });
+        SelectObject(dc, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(dc);
+        pm
+    }
+}
+
+/// (normal, hover) icon pixmaps for an executable, composed over the tile colours.
+fn icon_pair_for_exe(path: &str) -> Option<(Pixmap, Pixmap)> {
+    if path.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut sfi: SHFILEINFOW = mem::zeroed();
+        let r = SHGetFileInfoW(wide(path).as_ptr(), 0, &mut sfi, mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
+        if r == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        let a = render_icon_on(sfi.hIcon, D_CARD);
+        let b = render_icon_on(sfi.hIcon, TILE_HOVER);
+        DestroyIcon(sfi.hIcon);
+        match (a, b) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        }
+    }
+}
+
+const TILE_HOVER: Rgba = [26, 39, 64, 255];
+
+// ============================================================================
+// DRAWING
+// ============================================================================
+impl Canvas {
+    fn polygon(&mut self, pts: &[(f32, f32)], c: Rgba) {
+        let s = self.s;
+        let mut pb = PathBuilder::new();
+        for (i, p) in pts.iter().enumerate() {
+            if i == 0 {
+                pb.move_to(p.0 * s, p.1 * s);
+            } else {
+                pb.line_to(p.0 * s, p.1 * s);
+            }
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.fill(&path, c);
+        }
+    }
+
+    /// Draw a square pixmap scaled to `size` logical px with its top-left at (x, y).
+    fn blit_scaled(&mut self, src: &Pixmap, x: f32, y: f32, size: f32) {
+        let sc = size * self.s / src.width() as f32;
+        let (px, py) = ((x * self.s).round(), (y * self.s).round());
+        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        self.pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_row(sc, 0.0, 0.0, sc, px, py), self.mask.as_ref());
+    }
+}
+
+// ---- taskbar pill ------------------------------------------------------------------
+struct PillView {
+    w: f32,
+    h: f32,
+    expanded: bool,
+    text: String,
+    show_vis: bool,
+    display: [f32; NUM_BARS],
+    accent: Rgba,
+}
+
+fn draw_pill(cv: &mut Canvas, f: &mut Fonts, v: &PillView) {
+    cv.clear();
+    let (w, h) = (v.w, v.h);
+    if !v.expanded && w <= 26.0 {
+        cv.rect(0.0, 0.0, w, h, HIT); // invisible but clickable
+        cv.circle_stroke(w / 2.0, h / 2.0, 5.0, 2.0, P_FG);
+        return;
+    }
+    let bars_w = NUM_BARS as f32 * BAR_WIDTH + (NUM_BARS as f32 - 1.0) * BAR_GAP;
+    let vis_w = if v.show_vis { PAD * 2.0 + bars_w } else { 0.0 };
+    let gap = if !v.text.is_empty() && v.show_vis { 6.0 } else { 0.0 };
+    let media_w = (w - vis_w - gap).max(0.0);
+    let radius = (h / 2.0).min(16.0);
+    if !v.text.is_empty() && media_w > 16.0 {
+        cv.rrect(0.5, 0.5, media_w - 1.0, h - 1.0, radius, P_BG);
+        cv.rrect_stroke(0.5, 0.5, media_w - 1.0, h - 1.0, radius, 1.0, P_BORDER);
+        f.draw(cv, FontId::Semi, 12.0, PAD, h / 2.0, &v.text, P_FG, Al::L);
+    }
+    if v.show_vis {
+        let vx = w - vis_w;
+        cv.rrect(vx + 0.5, 0.5, vis_w - 1.0, h - 1.0, radius, P_BG);
+        cv.rrect_stroke(vx + 0.5, 0.5, vis_w - 1.0, h - 1.0, radius, 1.0, P_WHITE);
+        let max_h = BAR_HEIGHT.min(h - 8.0);
+        let base = (h + max_h) / 2.0;
+        let start = vx + PAD;
+        for i in 0..NUM_BARS {
+            let lvl = v.display[i].clamp(0.0, 1.0);
+            let bh = (lvl * max_h).max(1.5);
+            let x = start + i as f32 * (BAR_WIDTH + BAR_GAP);
+            cv.rrect(x, base - bh, BAR_WIDTH, bh, 1.0, v.accent);
+        }
+    }
+}
+
+// ---- compact popup player -------------------------------------------------------------
+const POPUP_W: f32 = 335.0;
+const POPUP_H: f32 = 160.0;
+const VU_RED: Rgba = [239, 68, 68, 255];
+
+struct PopupView {
+    title: String,
+    artist: String,
+    playing: bool,
+    pos_txt: String,
+    dur_txt: String,
+    frac: f32,
+    vu: f32,
+    hover: i32, // 0 none, 1 prev, 2 play, 3 next
+    accent: Rgba,
+}
+
+fn popup_btn_rects() -> [(f32, f32, f32, f32); 3] {
+    [(151.5, 76.0, 26.0, 26.0), (183.5, 74.0, 30.0, 30.0), (219.5, 76.0, 26.0, 26.0)]
+}
+
+fn draw_popup(cv: &mut Canvas, f: &mut Fonts, v: &PopupView, thumb: Option<&Pixmap>) {
+    cv.clear();
+    cv.rrect(12.0, 12.0, 311.0, 136.0, 12.0, P_BG);
+    cv.rrect_stroke(12.5, 12.5, 310.0, 135.0, 12.0, 1.0, P_BORDER);
+
+    match thumb {
+        Some(t) => cv.blit(t, 26.0, 26.0),
+        None => {
+            cv.rrect(26.0, 26.0, 76.0, 76.0, 8.0, P_TRACK);
+            f.draw(cv, FontId::Icons, 24.0, 64.0, 64.0, "\u{E8D6}", [113, 113, 122, 255], Al::C);
+        }
+    }
+    let title = f.elide(cv.s, FontId::Bold, 13.0, &v.title, 160.0);
+    f.draw(cv, FontId::Bold, 13.0, 116.0, 36.0, &title, P_FG, Al::L);
+    let artist = f.elide(cv.s, FontId::Ui, 11.0, &v.artist, 160.0);
+    f.draw(cv, FontId::Ui, 11.0, 116.0, 58.0, &artist, P_SUB, Al::L);
+
+    // transport buttons
+    let r = popup_btn_rects();
+    if v.hover == 1 {
+        cv.rrect(r[0].0, r[0].1, r[0].2, r[0].3, 6.0, [255, 255, 255, 26]);
+    }
+    if v.hover == 3 {
+        cv.rrect(r[2].0, r[2].1, r[2].2, r[2].3, 6.0, [255, 255, 255, 26]);
+    }
+    cv.rrect(r[1].0, r[1].1, r[1].2, r[1].3, 14.0, [255, 255, 255, if v.hover == 2 { 32 } else { 13 }]);
+    f.draw(cv, FontId::Icons, 15.0, r[0].0 + 13.0, r[0].1 + 13.0, "\u{E892}", P_FG, Al::C);
+    f.draw(cv, FontId::Icons, 16.0, r[1].0 + 15.0, r[1].1 + 15.0, if v.playing { "\u{E769}" } else { "\u{E768}" }, v.accent, Al::C);
+    f.draw(cv, FontId::Icons, 15.0, r[2].0 + 13.0, r[2].1 + 13.0, "\u{E893}", P_FG, Al::C);
+
+    // dotted VU meter (8 dots, lit from the bottom)
+    let dots = 8usize;
+    let lit = ((v.vu.clamp(0.0, 1.0) * dots as f32).round() as usize).min(dots);
+    let spacing = (76.0 - dots as f32 * 4.0) / (dots as f32 + 1.0);
+    for i in 0..dots {
+        let y = 27.0 + spacing + i as f32 * (4.0 + spacing) + 2.0;
+        let on = i >= dots - lit;
+        cv.circle(302.0, y, 2.0, if on { VU_RED } else { P_TRACK });
+    }
+
+    // timeline
+    f.draw(cv, FontId::Ui, 11.0, 60.0, 121.0, &v.pos_txt, P_SUB, Al::R);
+    cv.rrect(68.0, 119.0, 199.0, 4.0, 2.0, P_TRACK);
+    if v.frac > 0.0 {
+        cv.rrect(68.0, 119.0, (199.0 * v.frac.clamp(0.0, 1.0)).max(4.0), 4.0, 2.0, v.accent);
+    }
+    f.draw(cv, FontId::Ui, 11.0, 275.0, 121.0, &v.dur_txt, P_SUB, Al::L);
+}
+
+// ---- quit popup ---------------------------------------------------------------------------
+const QUIT_W: f32 = 252.0;
+const QUIT_H: f32 = 133.0;
+
+fn quit_btn_rect() -> (f32, f32, f32, f32) {
+    (26.0, 75.0, 200.0, 32.0)
+}
+
+fn draw_quit(cv: &mut Canvas, f: &mut Fonts, hover: bool) {
+    cv.clear();
+    cv.rrect(12.0, 12.0, 228.0, 109.0, 12.0, P_BG);
+    cv.rrect_stroke(12.5, 12.5, 227.0, 108.0, 12.0, 1.0, P_BORDER);
+    f.draw(cv, FontId::Bold, 13.0, 26.0, 35.0, "Taskbar Media", P_FG, Al::L);
+    f.draw(cv, FontId::Ui, 11.0, 26.0, 60.0, "Closes the widget and audio capture", P_SUB, Al::L);
+    let b = quit_btn_rect();
+    cv.rrect(b.0, b.1, b.2, b.3, 8.0, if hover { [239, 68, 68, 56] } else { [255, 255, 255, 15] });
+    f.draw(cv, FontId::Bold, 12.0, b.0 + b.2 / 2.0, b.1 + b.3 / 2.0, "Quit taskbar media", if hover { [252, 165, 165, 255] } else { P_FG }, Al::C);
+}
+
+// ---- window preview -----------------------------------------------------------------------
+const PV_MAX_W: f32 = 360.0;
+const PV_MAX_H: f32 = 225.0;
+const PV_HEAD: f32 = 28.0;
+const PV_PAD: f32 = 8.0;
+
+fn draw_preview(cv: &mut Canvas, f: &mut Fonts, w: f32, h: f32, title: &str, icon: Option<&Pixmap>, note: &str) {
+    cv.pm.fill(Color::from_rgba8(14, 22, 38, 255));
+    cv.rrect_stroke(0.5, 0.5, w - 1.0, h - 1.0, 0.0, 1.0, [42, 58, 85, 255]);
+    let mut x = PV_PAD;
+    if let Some(ic) = icon {
+        cv.blit_scaled(ic, x, (PV_HEAD - 16.0) / 2.0 + 2.0, 16.0);
+        x += 24.0;
+    }
+    let t = f.elide(cv.s, FontId::Bold, 12.0, title, w - x - PV_PAD);
+    f.draw(cv, FontId::Bold, 12.0, x, PV_HEAD / 2.0 + 2.0, &t, P_FG, Al::L);
+    let (bx, by, bw, bh) = (PV_PAD, PV_HEAD + PV_PAD, w - 2.0 * PV_PAD, h - PV_HEAD - 2.0 * PV_PAD);
+    cv.rect(bx, by, bw, bh, [6, 10, 18, 255]);
+    if !note.is_empty() {
+        f.draw(cv, FontId::Ui, 12.0, bx + bw / 2.0, by + bh / 2.0, note, D_DIM, Al::C);
+    }
+}
+
+// ---- weather icon (vector, no emoji font needed) ----------------------------------------------
+fn draw_cloud(cv: &mut Canvas, cx: f32, cy: f32, sz: f32, col: Rgba) {
+    cv.rrect(cx - 0.36 * sz, cy + 0.02 * sz, 0.72 * sz, 0.22 * sz, 0.11 * sz, col);
+    cv.circle(cx - 0.17 * sz, cy + 0.04 * sz, 0.16 * sz, col);
+    cv.circle(cx + 0.03 * sz, cy - 0.06 * sz, 0.22 * sz, col);
+    cv.circle(cx + 0.22 * sz, cy + 0.07 * sz, 0.15 * sz, col);
+}
+
+fn draw_sun(cv: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    let sun: Rgba = [250, 204, 21, 255];
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        cv.line(cx + a.cos() * r * 1.35, cy + a.sin() * r * 1.35, cx + a.cos() * r * 1.75, cy + a.sin() * r * 1.75, (r * 0.22).max(1.5), sun);
+    }
+    cv.circle(cx, cy, r, sun);
+}
+
+fn draw_weather_icon(cv: &mut Canvas, kind: Wx, is_day: bool, cx: f32, cy: f32, sz: f32) {
+    let cloud: Rgba = [203, 213, 225, 255];
+    let rain: Rgba = [96, 165, 250, 255];
+    match kind {
+        Wx::Clear => {
+            if is_day {
+                draw_sun(cv, cx, cy, sz * 0.24);
+            } else {
+                cv.circle(cx, cy, sz * 0.26, [226, 232, 240, 255]);
+                cv.circle(cx + sz * 0.13, cy - sz * 0.09, sz * 0.22, D_CARD);
+            }
+        }
+        Wx::PartlyCloudy => {
+            if is_day {
+                draw_sun(cv, cx - sz * 0.14, cy - sz * 0.14, sz * 0.15);
+            } else {
+                cv.circle(cx - sz * 0.14, cy - sz * 0.14, sz * 0.16, [226, 232, 240, 255]);
+            }
+            draw_cloud(cv, cx + sz * 0.04, cy + sz * 0.1, sz * 0.9, cloud);
+        }
+        Wx::Cloudy => draw_cloud(cv, cx, cy, sz, [148, 163, 184, 255]),
+        Wx::Fog => {
+            draw_cloud(cv, cx, cy - sz * 0.12, sz * 0.9, [148, 163, 184, 255]);
+            for i in 0..3 {
+                let y = cy + sz * (0.2 + 0.12 * i as f32);
+                cv.line(cx - sz * 0.32, y, cx + sz * 0.32, y, sz * 0.06, [148, 163, 184, 255]);
+            }
+        }
+        Wx::Rain => {
+            draw_cloud(cv, cx, cy - sz * 0.12, sz * 0.9, [148, 163, 184, 255]);
+            for i in 0..3 {
+                let x = cx - sz * 0.22 + sz * 0.22 * i as f32;
+                cv.line(x, cy + sz * 0.2, x - sz * 0.07, cy + sz * 0.4, sz * 0.07, rain);
+            }
+        }
+        Wx::Snow => {
+            draw_cloud(cv, cx, cy - sz * 0.12, sz * 0.9, [148, 163, 184, 255]);
+            for i in 0..3 {
+                let x = cx - sz * 0.22 + sz * 0.22 * i as f32;
+                cv.circle(x, cy + sz * 0.32, sz * 0.05, [226, 240, 255, 255]);
+            }
+        }
+        Wx::Thunder => {
+            draw_cloud(cv, cx, cy - sz * 0.12, sz * 0.9, [100, 116, 139, 255]);
+            cv.polygon(
+                &[(cx + sz * 0.04, cy + sz * 0.1), (cx - sz * 0.1, cy + sz * 0.34), (cx, cy + sz * 0.34), (cx - sz * 0.06, cy + sz * 0.5), (cx + sz * 0.14, cy + sz * 0.26), (cx + sz * 0.03, cy + sz * 0.26)],
+                [250, 204, 21, 255],
+            );
+        }
+        Wx::Unknown => cv.circle_stroke(cx, cy, sz * 0.25, 2.0, D_MUTED),
+    }
+}
+
+// ---- dashboard -----------------------------------------------------------------------------------
+const PANEL_W: f32 = 760.0;
+const PANEL_H: f32 = 490.0;
+const TABS_BOTTOM: f32 = 55.0;
+const CAL_X: f32 = 261.0;
+const CAL_Y: f32 = 235.0;
+const CAL_W: f32 = 250.0;
+const CAL_H: f32 = 228.0;
+const TILE_COLS: usize = 3;
+const TILE_H: f32 = 62.0;
+const TILE_GAP: f32 = 10.0;
+const VIEW: (f32, f32, f32, f32) = (17.0, 91.0, 726.0, 368.0);
+
+fn tile_w() -> f32 {
+    (726.0 - 8.0 - 2.0 * TILE_GAP) / TILE_COLS as f32
+}
+
+fn tile_rect(i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let (c, r) = (i % TILE_COLS, i / TILE_COLS);
+    (VIEW.0 + c as f32 * (tile_w() + TILE_GAP), VIEW.1 + r as f32 * (TILE_H + TILE_GAP) - scroll, tile_w(), TILE_H)
+}
+
+fn max_scroll(n: usize) -> f32 {
+    let rows = (n + TILE_COLS - 1) / TILE_COLS;
+    let content = if rows == 0 { 0.0 } else { rows as f32 * (TILE_H + TILE_GAP) - TILE_GAP };
+    (content - VIEW.3).max(0.0)
+}
+
+fn in_rect(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn cal_prev_rect() -> (f32, f32, f32, f32) {
+    (CAL_X + 12.0, CAL_Y + 10.0, 26.0, 26.0)
+}
+
+fn cal_next_rect() -> (f32, f32, f32, f32) {
+    (CAL_X + CAL_W - 12.0 - 26.0, CAL_Y + 10.0, 26.0, 26.0)
+}
+
+struct MediaLayout {
+    card: (f32, f32, f32, f32),
+    art_x: f32,
+    art_y: f32,
+    art: f32,
+    tx: f32,
+    tw: f32,
+    title_px: f32,
+    artist_px: f32,
+    source_px: f32,
+    time_px: f32,
+    y_title: f32,
+    y_artist: f32,
+    y_source: f32,
+    btn_y: f32,
+    btn: f32,
+    y_prog: f32,
+}
+
+fn media_layout(big: bool) -> MediaLayout {
+    if !big {
+        let card = (261.0, 67.0, 482.0, 156.0);
+        let top = card.1 + 12.0;
+        let btn_y = top + 22.0 + 3.0 + 18.0 + 3.0 + 14.0 + 14.0;
+        MediaLayout {
+            card,
+            art_x: card.0 + 12.0,
+            art_y: card.1 + 12.0,
+            art: 132.0,
+            tx: card.0 + 12.0 + 132.0 + 18.0,
+            tw: 308.0,
+            title_px: 17.0,
+            artist_px: 14.0,
+            source_px: 11.0,
+            time_px: 12.0,
+            y_title: top + 11.0,
+            y_artist: top + 22.0 + 3.0 + 9.0,
+            y_source: top + 22.0 + 3.0 + 18.0 + 3.0 + 7.0,
+            btn_y,
+            btn: 38.0,
+            y_prog: btn_y + 38.0 + 6.0 + 7.0,
+        }
+    } else {
+        let card = (17.0, 67.0, 726.0, 396.0);
+        let top = card.1 + (396.0 - 181.0) / 2.0;
+        let btn_y = top + 30.0 + 8.0 + 22.0 + 8.0 + 17.0 + 26.0;
+        MediaLayout {
+            card,
+            art_x: card.0 + 24.0,
+            art_y: card.1 + (396.0 - 300.0) / 2.0,
+            art: 300.0,
+            tx: card.0 + 24.0 + 300.0 + 30.0,
+            tw: 348.0,
+            title_px: 24.0,
+            artist_px: 16.0,
+            source_px: 13.0,
+            time_px: 14.0,
+            y_title: top + 15.0,
+            y_artist: top + 30.0 + 8.0 + 11.0,
+            y_source: top + 30.0 + 8.0 + 22.0 + 8.0 + 8.5,
+            btn_y,
+            btn: 46.0,
+            y_prog: btn_y + 46.0 + 10.0 + 7.0,
+        }
+    }
+}
+
+/// x of the 3 transport buttons (prev, play, next) for a media layout
+fn media_btn_rects(l: &MediaLayout) -> [(f32, f32, f32, f32); 3] {
+    let b = l.btn;
+    [(l.tx, l.btn_y, b, b), (l.tx + b + 8.0, l.btn_y, b, b), (l.tx + 2.0 * (b + 8.0), l.btn_y, b, b)]
+}
+
+struct DashModel {
+    tab: usize,
+    now: Now,
+    cal_y: i32,
+    cal_m: u32,
+    accent: Rgba,
+    user: String,
+    host: String,
+    uptime: String,
+    ram: (f32, f32, f32),
+    cpu: f32,
+    threads: usize,
+    media: MediaState,
+    display: [f32; NUM_BARS],
+    weather: Option<Weather>,
+    weather_failed: bool,
+    wins: Vec<WinInfo>,
+    win_hover: Option<usize>,
+    scroll: f32,
+    btn_hover: i32, // 0 none, 1 prev, 2 play, 3 next (media buttons of the visible tab)
+}
+
+struct DashAssets<'a> {
+    avatar: Option<&'a Pixmap>,
+    art_small: Option<&'a Pixmap>,
+    art_big: Option<&'a Pixmap>,
+    icons: &'a HashMap<String, (Pixmap, Pixmap)>,
+}
+
+fn card(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
+    cv.rrect(x, y, w, h, 16.0, D_CARD);
+}
+
+fn gauge(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, w: f32, h: f32, frac: f32, center: &str, label: &str, sub: &str, acc: Rgba) {
+    card(cv, x, y, w, h);
+    let cx = x + w / 2.0;
+    let cy = y + 12.0 + 31.0;
+    cv.circle_stroke(cx, cy, 28.0, 6.0, [255, 255, 255, 30]);
+    if frac > 0.0 {
+        cv.arc(cx, cy, 28.0, -90.0, frac.min(1.0) * 359.0, 6.0, acc);
+    }
+    f.draw(cv, FontId::MonoB, 13.0, cx, cy, center, P_FG, Al::C);
+    f.draw(cv, FontId::MonoB, 11.0, cx, y + 12.0 + 62.0 + 11.0, label, acc, Al::C);
+    f.draw(cv, FontId::Mono, 10.0, cx, y + 12.0 + 62.0 + 26.0, sub, D_DIM, Al::C);
+}
+
+fn draw_profile(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+    let acc = m.accent;
+    card(cv, 17.0, 67.0, 232.0, 396.0);
+    let cx = 17.0 + 116.0;
+    let ry = 67.0 + 16.0 + 75.0;
+    cv.circle_stroke(cx, ry, 72.0, 1.0, [255, 255, 255, 22]);
+    for i in 0..60u32 {
+        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::TAU / 60.0);
+        let col = if i <= m.now.s { with_alpha(acc, (60.0 + 180.0 * i as f32 / 60.0) as u8) } else { [255, 255, 255, 26] };
+        cv.circle(cx + ang.cos() * 63.0, ry + ang.sin() * 63.0, 1.7, col);
+    }
+    cv.circle(cx, ry, 40.0, [23, 34, 54, 255]);
+    match a.avatar {
+        Some(p) => cv.blit(p, cx - 40.0, ry - 40.0),
+        None => f.draw(cv, FontId::Icons, 30.0, cx, ry, "\u{E77B}", [111, 127, 156, 255], Al::C),
+    }
+    cv.circle_stroke(cx, ry, 40.0, 2.0, acc);
+
+    f.draw(cv, FontId::Mono, 13.0, cx, 247.0, greeting(m.now.h), acc, Al::C);
+    let name: String = m.user.to_uppercase().chars().take(14).collect();
+    f.draw(cv, FontId::MonoB, 19.0, cx, 272.0, &name, P_FG, Al::C);
+    let hw = f.width(cv.s, FontId::Mono, 13.0, &m.host);
+    let start = cx - (18.0 + hw) / 2.0;
+    f.draw(cv, FontId::Icons, 13.0, start, 296.0, "\u{E7F4}", P_FG, Al::L);
+    f.draw(cv, FontId::Mono, 13.0, start + 20.0, 296.0, &m.host, P_FG, Al::L);
+    f.draw(cv, FontId::Mono, 12.0, cx, 317.0, &m.uptime, P_FG, Al::C);
+
+    // clock "03 : 15 PM"
+    let hh = (m.now.h + 11) % 12 + 1;
+    let t1 = format!("{:02}", hh);
+    let t2 = format!("{:02}", m.now.mi);
+    let ampm = if m.now.h < 12 { " AM" } else { " PM" };
+    let colon = if m.now.s % 2 == 0 { acc } else { [59, 74, 99, 255] };
+    let w1 = f.width(cv.s, FontId::MonoB, 44.0, &t1);
+    let wc = f.width(cv.s, FontId::Mono, 38.0, ":");
+    let w2 = f.width(cv.s, FontId::MonoB, 44.0, &t2);
+    let wa = f.width(cv.s, FontId::Mono, 14.0, ampm);
+    let mut x = cx - (w1 + wc + w2 + wa) / 2.0;
+    let yc = 403.0;
+    f.draw(cv, FontId::MonoB, 44.0, x, yc, &t1, P_FG, Al::L);
+    x += w1;
+    f.draw(cv, FontId::Mono, 38.0, x, yc - 2.0, ":", colon, Al::L);
+    x += wc;
+    f.draw(cv, FontId::MonoB, 44.0, x, yc, &t2, P_FG, Al::L);
+    x += w2;
+    f.draw(cv, FontId::Mono, 14.0, x, yc + 10.0, ampm, D_DIM, Al::L);
+    let wd = WEEKDAYS[(dow_mon0(m.now.y, m.now.mo, m.now.d) % 7) as usize];
+    let date = format!("{}, {} {}", wd, m.now.d, MONTHS[(m.now.mo - 1) as usize]);
+    f.draw(cv, FontId::Mono, 13.0, cx, 440.0, &date, D_DIM, Al::C);
+}
+
+fn draw_calendar(cv: &mut Canvas, f: &mut Fonts, m: &DashModel) {
+    let (x, y, w, h) = (CAL_X, CAL_Y, CAL_W, CAL_H);
+    card(cv, x, y, w, h);
+    for (r, g) in [(cal_prev_rect(), "\u{E76B}"), (cal_next_rect(), "\u{E76C}")] {
+        cv.rrect(r.0, r.1, r.2, r.3, 10.0, [255, 255, 255, 15]);
+        f.draw(cv, FontId::Icons, 11.0, r.0 + 13.0, r.1 + 13.0, g, P_FG, Al::C);
+    }
+    let title = format!("{} {}", MONTHS[(m.cal_m - 1) as usize], m.cal_y);
+    f.draw(cv, FontId::MonoB, 13.0, x + w / 2.0, y + 23.0, &title, P_FG, Al::C);
+
+    let gx = x + 12.0;
+    let gy = y + 10.0 + 26.0 + 4.0;
+    let gw = w - 24.0;
+    let gh = h - (10.0 + 26.0 + 4.0) - 8.0;
+    let hdr = 20.0;
+    let rh = (gh - hdr) / 6.0;
+    let cwid = gw / 7.0;
+    for (i, ch) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+        let col = if i >= 5 { m.accent } else { D_DIM };
+        f.draw(cv, FontId::MonoB, 11.0, gx + cwid * i as f32 + cwid / 2.0, gy + hdr / 2.0, ch, col, Al::C);
+    }
+    let first = dow_mon0(m.cal_y, m.cal_m, 1) as i32;
+    let dim = days_in_month(m.cal_y, m.cal_m) as i32;
+    let (py, pm) = if m.cal_m == 1 { (m.cal_y - 1, 12) } else { (m.cal_y, m.cal_m - 1) };
+    let pdim = days_in_month(py, pm) as i32;
+    for n in 0..42i32 {
+        let dn = n - first + 1;
+        let (day, inmonth) = if dn < 1 {
+            (pdim + dn, false)
+        } else if dn > dim {
+            (dn - dim, false)
+        } else {
+            (dn, true)
+        };
+        let (r, c) = ((n / 7) as f32, (n % 7) as f32);
+        let cx = gx + cwid * c + cwid / 2.0;
+        let cy = gy + hdr + rh * r + rh / 2.0;
+        let today = inmonth && m.now.y == m.cal_y && m.now.mo == m.cal_m && m.now.d as i32 == day;
+        let col = if today {
+            D_BG
+        } else if inmonth {
+            P_FG
+        } else {
+            [91, 106, 132, 255]
+        };
+        if today {
+            cv.circle(cx, cy, (rh / 2.0 - 1.0).min(12.0), m.accent);
+        }
+        f.draw(cv, FontId::Mono, 12.0, cx, cy, &day.to_string(), col, Al::C);
+    }
+}
+
+fn draw_weather(cv: &mut Canvas, f: &mut Fonts, m: &DashModel) {
+    let (x, y, w, h) = (523.0, 235.0, 220.0, 108.0);
+    card(cv, x, y, w, h);
+    let unit = if WEATHER_FAHRENHEIT { "F" } else { "C" };
+    match &m.weather {
+        Some(wd) => {
+            let (kind, text) = wmo_info(wd.code);
+            draw_weather_icon(cv, kind, wd.is_day, x + 16.0 + 24.0, y + 10.0 + 26.0, 46.0);
+            f.draw(cv, FontId::MonoB, 28.0, x + 75.0, y + 27.0, &format!("{:.0}\u{00B0}{}", wd.temp, unit), P_FG, Al::L);
+            f.draw(cv, FontId::Mono, 13.0, x + 75.0, y + 52.0, text, m.accent, Al::L);
+            f.draw(cv, FontId::Mono, 12.0, x + 16.0, y + h - 18.0, &format!("L {:.0}\u{00B0}", wd.lo), D_DIM, Al::L);
+            f.draw(cv, FontId::Mono, 12.0, x + w / 2.0, y + h - 18.0, &format!("Feels {:.0}\u{00B0}", wd.feels), D_DIM, Al::C);
+            f.draw(cv, FontId::Mono, 12.0, x + w - 16.0, y + h - 18.0, &format!("H {:.0}\u{00B0}", wd.hi), D_DIM, Al::R);
+        }
+        None => {
+            let msg = if m.weather_failed { "Weather unavailable" } else { "Loading weather\u{2026}" };
+            f.draw(cv, FontId::Mono, 13.0, x + w / 2.0, y + h / 2.0, msg, m.accent, Al::C);
+        }
+    }
+}
+
+/// Media card without the ring (card, text, buttons, time, progress).
+fn draw_media_static(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, big: bool) {
+    let l = media_layout(big);
+    cv.rrect(l.card.0, l.card.1, l.card.2, l.card.3, if big { 18.0 } else { 16.0 }, D_CARD);
+    let st = &m.media;
+    let title = if st.title.is_empty() { "No media playing".to_string() } else { st.title.clone() };
+    let title = f.elide(cv.s, FontId::MonoB, l.title_px, &title, l.tw);
+    f.draw(cv, FontId::MonoB, l.title_px, l.tx, l.y_title, &title, P_FG, Al::L);
+    if !st.artist.is_empty() {
+        let artist = f.elide(cv.s, FontId::Mono, l.artist_px, &st.artist, l.tw);
+        f.draw(cv, FontId::Mono, l.artist_px, l.tx, l.y_artist, &artist, D_DIM, Al::L);
+    }
+    let src = pretty_source(&st.source);
+    if !src.is_empty() {
+        f.draw(cv, FontId::Mono, l.source_px, l.tx, l.y_source, &src, D_MUTED, Al::L);
+    }
+    // buttons
+    let rects = media_btn_rects(&l);
+    let rad = if big { 14.0 } else { 10.0 };
+    let glyphs = ["\u{E892}", if st.playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"];
+    for i in 0..3 {
+        let r = rects[i];
+        let hov = m.btn_hover == i as i32 + 1;
+        if i == 1 {
+            let c = if hov { mix(m.accent, P_WHITE, 0.15) } else { m.accent };
+            cv.rrect(r.0, r.1, r.2, r.3, rad, c);
+            f.draw(cv, FontId::Icons, if big { 22.0 } else { 17.0 }, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, glyphs[i], D_BG, Al::C);
+        } else {
+            cv.rrect(r.0, r.1, r.2, r.3, rad, [255, 255, 255, if hov { 36 } else { 15 }]);
+            f.draw(cv, FontId::Icons, if big { 20.0 } else { 16.0 }, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, glyphs[i], P_FG, Al::C);
+        }
+    }
+    // time + progress
+    let mut pos = st.position;
+    if st.playing && st.duration > 0.0 {
+        pos += st.pos_at.elapsed().as_secs_f64() * st.rate;
+    }
+    if st.duration > 0.0 {
+        pos = pos.min(st.duration);
+    }
+    let ttxt = if st.duration > 0.0 { format!("{} / {}", fmt_time(pos), fmt_time(st.duration)) } else { "--:-- / --:--".to_string() };
+    f.draw(cv, FontId::Mono, l.time_px, l.tx + l.tw, l.btn_y + l.btn / 2.0, &ttxt, D_DIM, Al::R);
+    cv.rrect(l.tx, l.y_prog - 2.0, l.tw, 4.0, 2.0, P_TRACK);
+    let frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
+    if frac > 0.0 {
+        cv.rrect(l.tx, l.y_prog - 2.0, (l.tw * frac).max(4.0), 4.0, 2.0, m.accent);
+    }
+}
+
+/// (x, y, size) of the visualizer ring for a tab, if that tab shows one.
+fn ring_rect(tab: usize) -> Option<(f32, f32, f32)> {
+    match tab {
+        0 => {
+            let l = media_layout(false);
+            Some((l.art_x, l.art_y, l.art))
+        }
+        1 => {
+            let l = media_layout(true);
+            Some((l.art_x, l.art_y, l.art))
+        }
+        _ => None,
+    }
+}
+
+fn ring_art_diameter(size: f32) -> f32 {
+    size * 0.58
+}
+
+fn draw_ring(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, size: f32, levels: &[f32; NUM_BARS], art: Option<&Pixmap>, accent: Rgba) {
+    let r_big = size / 2.0;
+    let (cx, cy) = (x + r_big, y + r_big);
+    let art_r = r_big * 0.58;
+    let r_in = art_r + r_big * 0.10;
+    let max_len = r_big - r_in - 2.0;
+    let bw = (size / 32.0).max(2.5);
+    const N: usize = 48;
+    let half = N / 2;
+    for i in 0..N {
+        let idx = if i < half { i } else { N - 1 - i };
+        let t = idx as f32 / (half - 1) as f32 * (NUM_BARS - 1) as f32;
+        let i0 = (t.floor() as usize).min(NUM_BARS - 1);
+        let i1 = (i0 + 1).min(NUM_BARS - 1);
+        let fr = t - i0 as f32;
+        let lv = (levels[i0] * (1.0 - fr) + levels[i1] * fr).clamp(0.0, 1.0).powf(0.7);
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / N as f32;
+        let r1 = r_in + 1.5 + lv * max_len;
+        let col = with_alpha(accent, (90.0 + 165.0 * lv) as u8);
+        cv.line(cx + a.cos() * r_in, cy + a.sin() * r_in, cx + a.cos() * r1, cy + a.sin() * r1, bw, col);
+    }
+    match art {
+        Some(p) => cv.blit(p, cx - art_r, cy - art_r),
+        None => {
+            cv.circle(cx, cy, art_r, [27, 39, 64, 255]);
+            f.draw(cv, FontId::Icons, art_r * 0.8, cx, cy, "\u{E8D6}", [75, 90, 117, 255], Al::C);
+        }
+    }
+    cv.circle_stroke(cx, cy, art_r, 1.5, [255, 255, 255, 45]);
+}
+
+fn draw_workspaces(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+    f.draw(cv, FontId::Mono, 12.0, 17.0, 75.0, "Open windows - hold the cursor on one to preview it, click to switch", D_DIM, Al::L);
+    cv.set_clip(VIEW.0, VIEW.1, VIEW.2, VIEW.3);
+    if m.wins.is_empty() {
+        f.draw(cv, FontId::Mono, 13.0, PANEL_W / 2.0, 200.0, "No open windows", D_DIM, Al::C);
+    }
+    for (i, w) in m.wins.iter().enumerate() {
+        let r = tile_rect(i, m.scroll);
+        if r.1 + r.3 < VIEW.1 || r.1 > VIEW.1 + VIEW.3 {
+            continue;
+        }
+        let hov = m.win_hover == Some(i);
+        cv.rrect(r.0, r.1, r.2, r.3, 12.0, if hov { TILE_HOVER } else { D_CARD });
+        if hov {
+            cv.rrect(r.0, r.1 + 14.0, 3.0, r.3 - 28.0, 1.5, m.accent);
+        }
+        let ix = r.0 + 14.0;
+        let iy = r.1 + (r.3 - 32.0) / 2.0;
+        match a.icons.get(&w.exe) {
+            Some((n, hv)) => cv.blit(if hov { hv } else { n }, ix, iy),
+            None => cv.rrect_stroke(ix + 2.0, iy + 4.0, 28.0, 24.0, 4.0, 1.5, D_MUTED),
+        }
+        let tx = ix + 32.0 + 12.0;
+        let tw = r.0 + r.2 - tx - 12.0;
+        let title = f.elide(cv.s, FontId::MonoB, 13.0, &w.title, tw);
+        f.draw(cv, FontId::MonoB, 13.0, tx, r.1 + 20.0, &title, P_FG, Al::L);
+        let name = std::path::Path::new(&w.exe).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        f.draw(cv, FontId::Mono, 11.0, tx, r.1 + 41.0, &name, D_MUTED, Al::L);
+    }
+    let ms = max_scroll(m.wins.len());
+    if ms > 0.0 {
+        let track = VIEW.3;
+        let th = (track * track / (track + ms)).max(24.0);
+        let ty = VIEW.1 + (track - th) * (m.scroll / ms);
+        cv.rrect(VIEW.0 + VIEW.2 - 5.0, ty, 4.0, th, 2.0, [255, 255, 255, 46]);
+    }
+    cv.clear_clip();
+}
+
+/// Everything except the visualizer rings.
+fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+    let acc = m.accent;
+    cv.clear_clip();
+    cv.clear();
+    cv.rrect(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0, D_BG);
+    cv.rrect_stroke(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0, 1.0, D_BORDER);
+
+    let cw = (PANEL_W - 2.0) / 3.0;
+    let tabs = [("\u{E80F}", "Dashboard"), ("\u{E8D6}", "Media"), ("\u{E7C4}", "Workspaces")];
+    cv.line(17.0, TABS_BOTTOM, PANEL_W - 17.0, TABS_BOTTOM, 1.0, [255, 255, 255, 22]);
+    for (i, (g, t)) in tabs.iter().enumerate() {
+        let cx = 1.0 + cw * i as f32 + cw / 2.0;
+        let on = i == m.tab;
+        let col = if on { acc } else { D_DIM };
+        f.draw(cv, FontId::Icons, 18.0, cx, 19.0, g, col, Al::C);
+        f.draw(cv, FontId::Mono, 13.0, cx, 40.0, t, col, Al::C);
+        if on {
+            cv.rrect(cx - 42.0, TABS_BOTTOM - 2.5, 84.0, 2.5, 1.2, acc);
+        }
+    }
+
+    match m.tab {
+        0 => {
+            draw_profile(cv, f, m, a);
+            draw_media_static(cv, f, m, false);
+            draw_calendar(cv, f, m);
+            draw_weather(cv, f, m);
+            gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc);
+            gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc);
+        }
+        1 => draw_media_static(cv, f, m, true),
+        _ => draw_workspaces(cv, f, m, a),
+    }
+    cv.rrect((PANEL_W - 64.0) / 2.0, PANEL_H - 1.0 - 22.0 + 9.0, 64.0, 4.0, 2.0, with_alpha(acc, 210));
+}
+
+/// The visualizer ring of the visible media card (drawn on top of a clean background).
+fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+    if let Some((x, y, size)) = ring_rect(m.tab) {
+        let art = if m.tab == 0 { a.art_small } else { a.art_big };
+        draw_ring(cv, f, x, y, size, &m.display, art, m.accent);
+    }
+}
+
+// ============================================================================
+// APP STATE
+// ============================================================================
+#[derive(Clone, Copy, PartialEq)]
+enum PState {
+    Hidden,
+    Opening,
+    Open,
+    Closing,
+}
+
+struct PillWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    visible: bool,
+    w_cur: f32,
+    anim_from: f32,
+    anim_to: f32,
+    anim_end: f32,
+    anim_t0: Instant,
+    animating: bool,
+    pill_h: f32,
+    anchored: bool,
+    anchor_x: f32,
+    base_y: f32,
+    last_pos: Option<(i32, i32)>,
+    display: [f32; NUM_BARS],
+    bars_visible: bool,
+    peeking: bool,
+    peek_until: f64,
+    text: String,
+    shown_text: String,
+    text_w: f32,
+    paint_text: String,
+    paint_vis: bool,
+    last_active: f64,
+    vu: f32,
+    live: bool,
+    prev_live: bool,
+    st: MediaState,
+    st_t: f64,
+    popup_t: f64,
+    tick_ms: u32,
+    fast_ms: u32,
+    rise: f32,
+    fall: f32,
+}
+
+#[derive(Clone, PartialEq)]
+struct PopupSig {
+    title: String,
+    artist: String,
+    playing: bool,
+    pos: String,
+    dur: String,
+    frac: i32,
+    lit: i32,
+    thumb: usize,
+    hover: i32,
+}
+
+struct PopupWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    visible: bool,
+    closed_at: f64,
+    hover: i32,
+    tracking: bool,
+    sig: Option<PopupSig>,
+    thumb_key: usize,
+    thumb_pm: Option<Pixmap>,
+    pos: (i32, i32),
+    w: i32,
+    h: i32,
+}
+
+struct QuitWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    visible: bool,
+    closed_at: f64,
+    hover: bool,
+    tracking: bool,
+    pos: (i32, i32),
+    w: i32,
+    h: i32,
+}
+
+struct DockWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+    tracking: bool,
+    dwell: Option<Instant>,
+    progress: f32,
+    logged_move: bool,
+}
+
+struct Stats {
+    t: Instant,
+    ram: (f32, f32, f32),
+    cpu: f32,
+    uptime: String,
+}
+
+struct PanelWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    state: PState,
+    t0: Instant,
+    final_pos: (i32, i32),
+    cur: (i32, i32, u8),
+    visible: bool,
+    tab: usize,
+    cal_y: i32,
+    cal_m: u32,
+    last_sec: u32,
+    closed_at: f64,
+    drag_y0: Option<f32>,
+    tracking: bool,
+    fg_at_open: HWND,
+    display: [f32; NUM_BARS],
+    live: bool,
+    frame_ms: u32,
+    rise: f32,
+    fall: f32,
+    snapshot: Option<Pixmap>,
+    avatar_pm: Option<Pixmap>,
+    avatar_loaded: bool,
+    art_small: Option<Pixmap>,
+    art_big: Option<Pixmap>,
+    art_key: usize,
+    wins: Vec<WinInfo>,
+    win_hover: Option<usize>,
+    scroll: f32,
+    btn_hover: i32,
+    pending: Option<usize>,
+    preview_idx: Option<usize>,
+    media_sig: (String, String, bool, usize),
+    weather_sig: (u32, bool),
+    tick_n: u32,
+}
+
+struct PreviewWin {
+    hwnd: HWND,
+    surf: Surface,
+    cv: Canvas,
+    visible: bool,
+    thumb: isize,
+    src: (i32, i32),
+    w: i32,
+    h: i32,
+    box_l: (f32, f32, f32, f32), // logical (x, y, w, h) of the thumbnail box
+}
+
+struct App {
+    s: f32,
+    scr_w: i32,
+    scr_h: i32,
+    accent: Rgba,
+    dash_accent: Rgba,
+    fonts: Fonts,
+    media: MediaHandle,
+    audio: AudioHandle,
+    pill: PillWin,
+    popup: PopupWin,
+    quit: QuitWin,
+    dock: DockWin,
+    panel: PanelWin,
+    preview: PreviewWin,
+    cpu: CpuMeter,
+    stats: Stats,
+    weather: Arc<Mutex<WeatherShared>>,
+    avatar: Arc<Mutex<AvatarShared>>,
+    user: String,
+    host: String,
+    icons: HashMap<String, (Pixmap, Pixmap)>,
+    mouse_hook: HHOOK,
+    event_hook: HWINEVENTHOOK,
+    closing: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = RefCell::new(None);
+}
+
+fn arc_key(t: &Option<Arc<Thumb>>) -> usize {
+    t.as_ref().map(|a| Arc::as_ptr(a) as usize).unwrap_or(0)
+}
+
+fn esc_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 }
+}
+
+impl App {
+    fn start(&mut self) {
+        MAIN_HWND.store(self.pill.hwnd as isize, Ordering::Relaxed);
+        unsafe {
+            SetTimer(self.pill.hwnd, ID_TICK, IDLE_TICK_MS, None);
+            SetTimer(self.pill.hwnd, ID_TOP, 500, None);
+            self.event_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+            if RegisterHotKey(self.pill.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, 0x44) == 0 {
+                log("could not register the Ctrl+Alt+D hotkey (already in use?)");
+            }
+        }
+        unsafe {
+            self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
+            if self.mouse_hook.is_null() {
+                log(&format!("mouse hook FAILED (err={}); falling back to window messages", GetLastError()));
+            } else {
+                log("global mouse hook installed");
+            }
+        }
+        self.pill_relayout();
+        self.pill_keep_on_top();
+        log(&format!(
+            "started: scale={:.2} screen={}x{} dock=({},{} {}x{}) dashboard={}",
+            self.s, self.scr_w, self.scr_h, self.dock.x, self.dock.y, self.dock.w, self.dock.h, DASH_ENABLED
+        ));
+    }
+
+    // ------------------------------------------------------------------------------------
+    // taskbar pill
+    // ------------------------------------------------------------------------------------
+    fn pill_relayout(&mut self) {
+        let s = self.s;
+        let shown = self.fonts.elide(s, FontId::Semi, 12.0, &self.pill.text, MAX_TEXT_WIDTH);
+        let text_w = if shown.is_empty() { 0.0 } else { self.fonts.width(s, FontId::Semi, 12.0, &shown) };
+        self.pill.shown_text = shown.clone();
+        self.pill.text_w = text_w;
+        let bars_w = NUM_BARS as f32 * BAR_WIDTH + (NUM_BARS as f32 - 1.0) * BAR_GAP;
+        let target_w;
+        if self.pill.bars_visible || self.pill.peeking {
+            self.pill.paint_text = shown.clone();
+            self.pill.paint_vis = self.pill.bars_visible;
+            let media_w = if !shown.is_empty() { PAD * 2.0 + text_w } else { 0.0 };
+            let vis_w = if self.pill.bars_visible { PAD * 2.0 + bars_w } else { 0.0 };
+            let gap = if media_w > 0.0 && vis_w > 0.0 { 6.0 } else { 0.0 };
+            target_w = media_w + gap + vis_w;
+        } else {
+            target_w = 24.0;
+        }
+        if (target_w - self.pill.anim_end).abs() > 0.001 {
+            self.pill.anim_from = self.pill.w_cur;
+            self.pill.anim_to = target_w;
+            self.pill.anim_end = target_w;
+            self.pill.anim_t0 = Instant::now();
+            self.pill.animating = true;
+        }
+    }
+
+    fn pill_refresh_anchor(&mut self) {
+        let (tray, notify) = tray_windows();
+        let r = match get_rect(tray) {
+            Some(r) => r,
+            None => return,
+        };
+        let s = self.s;
+        let tb_h = (r.bottom - r.top) as f32 / s;
+        let h = ((tb_h - 2.0 * V_MARGIN) as i32).max(22) + EXTRA_HEIGHT;
+        if h as f32 != self.pill.pill_h {
+            self.pill.pill_h = h as f32;
+            self.pill_relayout();
+        }
+        self.pill.base_y = r.bottom as f32 - (V_MARGIN - OFFSET_Y) * s;
+        self.pill.anchor_x = if POSITION_RIGHT {
+            let nl = get_rect(notify).map(|nr| nr.left).unwrap_or(r.right);
+            nl as f32 - OFFSET_X * s
+        } else {
+            r.left as f32 + OFFSET_X * s
+        };
+        self.pill.anchored = true;
+    }
+
+    fn pill_size_phys(&self) -> (i32, i32) {
+        (((self.pill.w_cur * self.s).round() as i32).max(1), ((self.pill.pill_h * self.s).round() as i32).max(1))
+    }
+
+    fn pill_present(&mut self) {
+        if !self.pill.anchored {
+            return;
+        }
+        let (wp, hp) = self.pill_size_phys();
+        let y = (self.pill.base_y - hp as f32) as i32;
+        let x = if POSITION_RIGHT { (self.pill.anchor_x - wp as f32) as i32 } else { self.pill.anchor_x as i32 };
+        self.pill.last_pos = Some((x, y));
+        self.pill.surf.present(self.pill.hwnd, x, y, wp, hp, 255);
+        if self.pill.visible {
+            set_hit_rect(T_PILL, x, y, x + wp, y + hp);
+        }
+    }
+
+    fn pill_paint(&mut self) {
+        let view = PillView {
+            w: self.pill.w_cur,
+            h: self.pill.pill_h,
+            expanded: self.pill.bars_visible || self.pill.peeking,
+            text: self.pill.paint_text.clone(),
+            show_vis: self.pill.paint_vis,
+            display: self.pill.display,
+            accent: self.accent,
+        };
+        draw_pill(&mut self.pill.cv, &mut self.fonts, &view);
+        self.pill.surf.upload(&self.pill.cv.pm);
+        if self.pill.visible {
+            self.pill_present();
+        }
+    }
+
+    /// 500 ms timer + foreground changes: fullscreen hide/show, taskbar geometry, z-order.
+    fn pill_keep_on_top(&mut self) {
+        if self.closing {
+            return;
+        }
+        let fs = is_fullscreen_active();
+        self.overlays_sync(fs);
+        if fs {
+            if self.pill.visible {
+                self.close_media_popup();
+                self.close_quit_popup();
+                unsafe {
+                    ShowWindow(self.pill.hwnd, SW_HIDE);
+                }
+                self.pill.visible = false;
+                clear_hit_rect(T_PILL);
+            }
+            return;
+        }
+        self.pill_refresh_anchor();
+        if !self.pill.visible {
+            if !self.pill.anchored {
+                return;
+            }
+            self.pill.visible = true;
+            self.pill_paint();
+            unsafe {
+                ShowWindow(self.pill.hwnd, SW_SHOWNOACTIVATE);
+            }
+            raise_overlay(self.pill.hwnd);
+        } else {
+            self.pill_present();
+            raise_overlay(self.pill.hwnd);
+        }
+    }
+
+    fn pill_update(&mut self) {
+        if self.closing {
+            return;
+        }
+        let now = now_s();
+
+        // width animation (OutCubic, 280 ms)
+        let mut anim_repaint = false;
+        if self.pill.animating {
+            let t = (self.pill.anim_t0.elapsed().as_secs_f32() / 0.28).min(1.0);
+            let w = self.pill.anim_from + (self.pill.anim_to - self.pill.anim_from) * ease_out(t);
+            self.pill.w_cur = if t >= 1.0 { self.pill.anim_to } else { w };
+            if t >= 1.0 {
+                self.pill.animating = false;
+            }
+            anim_repaint = true;
+        }
+
+        let (target, vu_raw, fresh) = self.audio.read();
+        self.pill.vu = if fresh { vu_raw } else { 0.0 };
+        if self.pill.vu > 0.02 {
+            self.pill.last_active = now;
+        }
+
+        // bar smoothing only while audio flows or bars are still falling
+        if fresh || self.pill.live {
+            let tgt = if fresh { target } else { [0.0; NUM_BARS] };
+            let (rise, fall) = (self.pill.rise, self.pill.fall);
+            let mut mx = 0.0f32;
+            for i in 0..NUM_BARS {
+                let d = self.pill.display[i];
+                let nd = if tgt[i] > d { d + (tgt[i] - d) * rise } else { d * fall };
+                self.pill.display[i] = nd;
+                if nd > mx {
+                    mx = nd;
+                }
+            }
+            self.pill.live = fresh || mx > 0.003;
+            if !self.pill.live {
+                self.pill.display = [0.0; NUM_BARS];
+            }
+        }
+
+        let bars_vis = (now - self.pill.last_active) < HIDE_IDLE_AFTER;
+
+        if now - self.pill.st_t > 0.1 {
+            self.pill.st = self.media.state();
+            self.pill.st_t = now;
+        }
+        let text = {
+            let st = &self.pill.st;
+            if !st.title.is_empty() && !st.artist.is_empty() {
+                format!("{} - {}", st.title, st.artist)
+            } else if !st.title.is_empty() {
+                st.title.clone()
+            } else {
+                st.artist.clone()
+            }
+        };
+
+        if bars_vis {
+            self.pill.peek_until = 0.0;
+        }
+        let popup_open = self.popup.visible;
+        let peeking = !bars_vis && (now < self.pill.peek_until || popup_open);
+        let new_text = if bars_vis {
+            text
+        } else if peeking {
+            if PEEK_SHOW_PAUSED_TITLE && self.pill.st.has_session && !text.is_empty() {
+                text
+            } else {
+                "No media playing".to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        let changed = bars_vis != self.pill.bars_visible || peeking != self.pill.peeking || new_text != self.pill.text;
+        if changed {
+            self.pill.bars_visible = bars_vis;
+            self.pill.peeking = peeking;
+            self.pill.text = new_text;
+            self.pill_relayout();
+        }
+
+        if popup_open && now - self.pill.popup_t >= 0.05 {
+            self.pill.popup_t = now;
+            self.popup_draw(false);
+        }
+        if (self.popup.visible || self.quit.visible) && esc_down() {
+            self.close_media_popup();
+            self.close_quit_popup();
+        }
+
+        // adaptive tick: full frame rate only while something is moving
+        let want = if self.pill.live || self.pill.animating {
+            self.pill.fast_ms
+        } else if self.popup.visible {
+            POPUP_TICK_MS
+        } else {
+            IDLE_TICK_MS
+        };
+        if want != self.pill.tick_ms {
+            self.pill.tick_ms = want;
+            unsafe {
+                SetTimer(self.pill.hwnd, ID_TICK, want, None);
+            }
+        }
+
+        if changed || self.pill.live || self.pill.prev_live || anim_repaint {
+            self.pill_paint();
+        }
+        self.pill.prev_live = self.pill.live;
+    }
+
+    fn pill_press(&mut self, left: bool) {
+        let expanded = self.pill.bars_visible || self.pill.peeking;
+        let now = now_s();
+        if left {
+            if !expanded {
+                self.pill.peek_until = now + PEEK_SECONDS;
+                self.pill_update();
+            } else if self.popup.visible {
+                self.close_media_popup();
+            } else if now - self.popup.closed_at > 0.2 {
+                self.open_media_popup();
+            }
+        } else if self.quit.visible {
+            self.close_quit_popup();
+        } else if now - self.quit.closed_at > 0.2 {
+            self.close_media_popup();
+            self.open_quit_popup();
+        }
+    }
+
+    fn pill_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_APP_MOUSE => {
+                self.on_mouse(wp, lp);
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.pill_press(true);
+                Some(0)
+            }
+            WM_RBUTTONDOWN => {
+                self.pill_press(false);
+                Some(0)
+            }
+            WM_TIMER => {
+                if wp == ID_TICK {
+                    self.pill_update();
+                } else if wp == ID_TOP {
+                    self.pill_keep_on_top();
+                } else if wp == ID_TOP2 {
+                    unsafe {
+                        KillTimer(self.pill.hwnd, ID_TOP2);
+                    }
+                    self.pill_keep_on_top();
+                }
+                Some(0)
+            }
+            WM_APP_TOP => {
+                // foreground window changed: re-assert z-order now and again shortly after,
+                // and close the popups (like focus-loss closes a Qt popup)
+                self.pill_keep_on_top();
+                unsafe {
+                    SetTimer(self.pill.hwnd, ID_TOP2, 150, None);
+                }
+                self.close_media_popup();
+                self.close_quit_popup();
+                Some(0)
+            }
+            WM_APP_OUTSIDE => {
+                match wp {
+                    0 => self.close_media_popup(),
+                    1 => self.close_quit_popup(),
+                    _ => self.close_panel(),
+                }
+                Some(0)
+            }
+            WM_HOTKEY => {
+                self.toggle_panel();
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // mouse hook (only while a popup is open)
+    // ------------------------------------------------------------------------------------
+    /// The mouse hook is installed once at startup (see `start`); nothing to do per popup.
+    fn sync_hook(&mut self) {}
+
+    fn screen_clamp_x(&self, x: i32, w: i32) -> i32 {
+        let m = (4.0 * self.s) as i32;
+        x.max(m).min(self.scr_w - w - m)
+    }
+
+    // ------------------------------------------------------------------------------------
+    // compact popup player
+    // ------------------------------------------------------------------------------------
+    fn popup_draw(&mut self, force: bool) {
+        let st = self.media.state();
+        let s = self.s;
+        let key = arc_key(&st.thumb);
+        if key != self.popup.thumb_key {
+            self.popup.thumb_key = key;
+            self.popup.thumb_pm = st.thumb.as_ref().and_then(|t| thumb_to_pixmap(t)).and_then(|pm| mask_art(&pm, (76.0 * s).round() as u32, Some(8.0 * s)));
+        }
+        let mut pos = st.position;
+        if st.playing && st.duration > 0.0 {
+            pos += st.pos_at.elapsed().as_secs_f64() * st.rate;
+        }
+        if st.duration > 0.0 {
+            pos = pos.min(st.duration);
+        }
+        let (pos_txt, dur_txt) = if st.duration > 0.0 { (fmt_time(pos), fmt_time(st.duration)) } else { ("--:--".to_string(), "--:--".to_string()) };
+        let frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
+        let vu = self.pill.vu;
+        let title = if st.title.is_empty() { "No media playing".to_string() } else { st.title.clone() };
+        let sig = PopupSig {
+            title: title.clone(),
+            artist: st.artist.clone(),
+            playing: st.playing,
+            pos: pos_txt.clone(),
+            dur: dur_txt.clone(),
+            frac: (frac * 1000.0) as i32,
+            lit: (vu.clamp(0.0, 1.0) * 8.0).round() as i32,
+            thumb: key,
+            hover: self.popup.hover,
+        };
+        if !force && self.popup.sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.popup.sig = Some(sig);
+        let view = PopupView { title, artist: st.artist, playing: st.playing, pos_txt, dur_txt, frac, vu, hover: self.popup.hover, accent: self.accent };
+        draw_popup(&mut self.popup.cv, &mut self.fonts, &view, self.popup.thumb_pm.as_ref());
+        self.popup.surf.upload(&self.popup.cv.pm);
+        if self.popup.visible {
+            self.popup.surf.present(self.popup.hwnd, self.popup.pos.0, self.popup.pos.1, self.popup.w, self.popup.h, 255);
+        }
+    }
+
+    fn open_media_popup(&mut self) {
+        let s = self.s;
+        self.popup.hover = 0;
+        self.popup_draw(true);
+        let (px, py) = self.pill.last_pos.unwrap_or((0, 0));
+        let (wp, _) = self.pill_size_phys();
+        let (pw, ph) = (self.popup.w, self.popup.h);
+        let x = self.screen_clamp_x(px + wp / 2 - pw / 2, pw);
+        let y = py - ph - (4.0 * s) as i32;
+        self.popup.pos = (x, y);
+        self.popup.visible = true;
+        self.popup.surf.present(self.popup.hwnd, x, y, pw, ph, 255);
+        unsafe {
+            ShowWindow(self.popup.hwnd, SW_SHOWNOACTIVATE);
+        }
+        raise_overlay(self.popup.hwnd);
+        let m = (12.0 * s) as i32;
+        set_pop_rect(0, x + m, y + m, x + pw - m, y + ph - m);
+        self.sync_hook();
+        self.pill_update();
+    }
+
+    fn close_media_popup(&mut self) {
+        if !self.popup.visible {
+            return;
+        }
+        self.popup.visible = false;
+        self.popup.closed_at = now_s();
+        clear_pop_rect(0);
+        unsafe {
+            ShowWindow(self.popup.hwnd, SW_HIDE);
+        }
+        self.sync_hook();
+    }
+
+    fn popup_hover(&mut self, lx: f32, ly: f32) {
+        let mut hv = 0;
+        for (i, r) in popup_btn_rects().iter().enumerate() {
+            if in_rect(*r, lx, ly) {
+                hv = i as i32 + 1;
+            }
+        }
+        if hv != self.popup.hover {
+            self.popup.hover = hv;
+            self.popup_draw(false);
+        }
+    }
+
+    fn popup_leave(&mut self) {
+        if self.popup.hover != 0 {
+            self.popup.hover = 0;
+            self.popup_draw(false);
+        }
+    }
+
+    fn popup_click(&mut self, lx: f32, ly: f32) {
+        for (i, r) in popup_btn_rects().iter().enumerate() {
+            if in_rect(*r, lx, ly) {
+                let cmd = match i {
+                    0 => MediaCmd::Prev,
+                    1 => MediaCmd::Toggle,
+                    _ => MediaCmd::Next,
+                };
+                self.media.command(cmd);
+            }
+        }
+    }
+
+    /// Window-level mouse messages (only used if the global hook could not be installed).
+    fn popup_msg(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+        let s = self.s;
+        let (px, py) = mouse_xy(lp);
+        let (x, y) = (px as f32 / s, py as f32 / s);
+        match msg {
+            WM_MOUSEMOVE => {
+                self.popup_hover(x, y);
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.popup_leave();
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.popup_click(x, y);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // quit popup
+    // ------------------------------------------------------------------------------------
+    fn quit_draw(&mut self) {
+        draw_quit(&mut self.quit.cv, &mut self.fonts, self.quit.hover);
+        self.quit.surf.upload(&self.quit.cv.pm);
+        if self.quit.visible {
+            self.quit.surf.present(self.quit.hwnd, self.quit.pos.0, self.quit.pos.1, self.quit.w, self.quit.h, 255);
+        }
+    }
+
+    fn open_quit_popup(&mut self) {
+        let s = self.s;
+        self.quit.hover = false;
+        self.quit_draw();
+        let (px, py) = self.pill.last_pos.unwrap_or((0, 0));
+        let (wp, _) = self.pill_size_phys();
+        let (qw, qh) = (self.quit.w, self.quit.h);
+        let x = self.screen_clamp_x(px + wp / 2 - qw / 2, qw);
+        let y = py - qh - (4.0 * s) as i32;
+        self.quit.pos = (x, y);
+        self.quit.visible = true;
+        self.quit.surf.present(self.quit.hwnd, x, y, qw, qh, 255);
+        unsafe {
+            ShowWindow(self.quit.hwnd, SW_SHOWNOACTIVATE);
+        }
+        raise_overlay(self.quit.hwnd);
+        let m = (12.0 * s) as i32;
+        set_pop_rect(1, x + m, y + m, x + qw - m, y + qh - m);
+        self.sync_hook();
+    }
+
+    fn close_quit_popup(&mut self) {
+        if !self.quit.visible {
+            return;
+        }
+        self.quit.visible = false;
+        self.quit.closed_at = now_s();
+        clear_pop_rect(1);
+        unsafe {
+            ShowWindow(self.quit.hwnd, SW_HIDE);
+        }
+        self.sync_hook();
+    }
+
+    fn quit_hover(&mut self, lx: f32, ly: f32) {
+        let hv = in_rect(quit_btn_rect(), lx, ly);
+        if hv != self.quit.hover {
+            self.quit.hover = hv;
+            self.quit_draw();
+        }
+    }
+
+    fn quit_leave(&mut self) {
+        if self.quit.hover {
+            self.quit.hover = false;
+            self.quit_draw();
+        }
+    }
+
+    fn quit_click(&mut self, lx: f32, ly: f32) {
+        if in_rect(quit_btn_rect(), lx, ly) {
+            log("quit requested from the popup");
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    /// Window-level mouse messages (only used if the global hook could not be installed).
+    fn quit_msg(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+        let s = self.s;
+        let (px, py) = mouse_xy(lp);
+        let (x, y) = (px as f32 / s, py as f32 / s);
+        match msg {
+            WM_MOUSEMOVE => {
+                self.quit_hover(x, y);
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.quit_leave();
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.quit_click(x, y);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+// ============================================================================
+// DOCK LINE + DASHBOARD + PREVIEW
+// ============================================================================
+impl App {
+    // ------------------------------------------------------------------------------------
+    // overlays shared housekeeping (called from the pill's 500 ms tick / foreground change)
+    // ------------------------------------------------------------------------------------
+    fn overlays_sync(&mut self, fs: bool) {
+        if !DASH_ENABLED {
+            return;
+        }
+        if fs {
+            if self.panel.visible {
+                self.finish_hide_panel();
+            }
+            if self.dock.visible {
+                self.cancel_dwell();
+                unsafe {
+                    ShowWindow(self.dock.hwnd, SW_HIDE);
+                }
+                self.dock.visible = false;
+                clear_hit_rect(T_DOCK);
+            }
+            return;
+        }
+        if !self.dock.visible {
+            self.render_dock();
+            unsafe {
+                ShowWindow(self.dock.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.dock.visible = true;
+            set_hit_rect(T_DOCK, self.dock.x, self.dock.y, self.dock.x + self.dock.w, self.dock.y + self.dock.h);
+            log("dock line shown");
+        }
+        raise_overlay(self.dock.hwnd);
+        if self.panel.visible {
+            raise_overlay(self.panel.hwnd);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // dock line (hold 0.6 s / click to open the dashboard)
+    // ------------------------------------------------------------------------------------
+    fn render_dock(&mut self) {
+        let t = self.dock.progress;
+        let a = self.dash_accent;
+        {
+            let cv = &mut self.dock.cv;
+            cv.pm.fill(Color::from_rgba8(HIT[0], HIT[1], HIT[2], HIT[3]));
+            let lerp = |w: u8, c: u8| (w as f32 + (c as f32 - w as f32) * t) as u8;
+            let col = [lerp(255, a[0]), lerp(255, a[1]), lerp(255, a[2]), (120.0 + 135.0 * t) as u8];
+            let w = DASH_LINE_W * (1.0 + 0.5 * t);
+            let h = 4.0 + t;
+            cv.rrect((DASH_HOT_W - w) / 2.0, DOCK_H - h - 2.0, w, h, h / 2.0, col);
+        }
+        self.dock.surf.upload(&self.dock.cv.pm);
+        self.dock.surf.present(self.dock.hwnd, self.dock.x, self.dock.y, self.dock.w, self.dock.h, 255);
+    }
+
+    fn dock_can_open(&self) -> bool {
+        !self.panel.visible && now_s() - self.panel.closed_at > 0.25
+    }
+
+    fn cancel_dwell(&mut self) {
+        unsafe {
+            KillTimer(self.dock.hwnd, ID_DWELL);
+        }
+        self.dock.dwell = None;
+        if self.dock.progress != 0.0 {
+            self.dock.progress = 0.0;
+            self.render_dock();
+        }
+    }
+
+    fn dock_enter(&mut self) {
+        if !self.dock.logged_move {
+            self.dock.logged_move = true;
+            log("dock line: cursor is over it (hover works)");
+        }
+        if self.dock_can_open() && self.dock.dwell.is_none() {
+            self.dock.dwell = Some(Instant::now());
+            unsafe {
+                SetTimer(self.dock.hwnd, ID_DWELL, 16, None);
+            }
+        }
+    }
+
+    fn dock_leave(&mut self) {
+        self.cancel_dwell();
+    }
+
+    fn dock_click(&mut self) {
+        log("dock line clicked");
+        if self.dock_can_open() {
+            self.cancel_dwell();
+            self.open_panel();
+        }
+    }
+
+    fn dock_msg(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEMOVE => {
+                self.dock_enter();
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.dock_leave();
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.dock_click();
+                Some(0)
+            }
+            WM_TIMER => {
+                if wp == ID_DWELL {
+                    if let Some(t0) = self.dock.dwell {
+                        let p = (t0.elapsed().as_secs_f32() / DASH_DWELL.as_secs_f32()).min(1.0);
+                        if p >= 1.0 {
+                            log("dwell complete - opening dashboard");
+                            self.cancel_dwell();
+                            self.open_panel();
+                        } else {
+                            self.dock.progress = p;
+                            self.render_dock();
+                        }
+                    }
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Mouse events from the global hook (posted to the main window).
+    fn on_mouse(&mut self, wp: WPARAM, lp: LPARAM) {
+        let t = wp & 0xFF; // 0xFF = none
+        let kind = (wp >> 8) & 0xFF;
+        let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
+        let x = ((lp as i64) & 0xFFFF_FFFF) as u32 as i32;
+        let y = ((lp as i64) >> 32) as i32;
+        let s = self.s;
+        if kind == MK_LUP {
+            self.panel_up();
+            return;
+        }
+        if kind == MK_RUP {
+            return;
+        }
+        let loc = |ox: i32, oy: i32| ((x - ox) as f32 / s, (y - oy) as f32 / s);
+        match t {
+            T_PILL => match kind {
+                MK_LDOWN => self.pill_press(true),
+                MK_RDOWN => self.pill_press(false),
+                _ => {}
+            },
+            T_POPUP => {
+                let o = self.popup.pos;
+                let (lx, ly) = loc(o.0, o.1);
+                match kind {
+                    MK_MOVE => self.popup_hover(lx, ly),
+                    MK_LEAVE => self.popup_leave(),
+                    MK_LDOWN => self.popup_click(lx, ly),
+                    _ => {}
+                }
+            }
+            T_QUIT => {
+                let o = self.quit.pos;
+                let (lx, ly) = loc(o.0, o.1);
+                match kind {
+                    MK_MOVE => self.quit_hover(lx, ly),
+                    MK_LEAVE => self.quit_leave(),
+                    MK_LDOWN => self.quit_click(lx, ly),
+                    _ => {}
+                }
+            }
+            T_DOCK => match kind {
+                MK_MOVE => self.dock_enter(),
+                MK_LEAVE => self.dock_leave(),
+                MK_LDOWN => self.dock_click(),
+                _ => {}
+            },
+            T_PANEL => {
+                let (lx, ly) = loc(self.panel.cur.0, self.panel.cur.1);
+                match kind {
+                    MK_MOVE => self.panel_move(lx, ly),
+                    MK_LEAVE => self.panel_leave(),
+                    MK_LDOWN => self.panel_down(lx, ly),
+                    MK_WHEEL => self.panel_wheel(delta as f32),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // dashboard panel
+    // ------------------------------------------------------------------------------------
+    fn make_model(&mut self) -> DashModel {
+        if self.stats.t.elapsed() >= Duration::from_millis(900) {
+            let cpu = self.cpu.read();
+            self.stats = Stats { t: Instant::now(), ram: ram_info(), cpu, uptime: uptime_text() };
+        }
+        let (weather, failed) = match self.weather.lock() {
+            Ok(g) => (g.data.clone(), g.failed),
+            Err(_) => (None, false),
+        };
+        DashModel {
+            tab: self.panel.tab,
+            now: local_now(),
+            cal_y: self.panel.cal_y,
+            cal_m: self.panel.cal_m,
+            accent: self.dash_accent,
+            user: self.user.clone(),
+            host: self.host.clone(),
+            uptime: self.stats.uptime.clone(),
+            ram: self.stats.ram,
+            cpu: self.stats.cpu,
+            threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            media: self.media.state(),
+            display: self.panel.display,
+            weather,
+            weather_failed: failed,
+            wins: self.panel.wins.clone(),
+            win_hover: self.panel.win_hover,
+            scroll: self.panel.scroll,
+            btn_hover: self.panel.btn_hover,
+        }
+    }
+
+    fn render_panel_full(&mut self) {
+        let m = self.make_model();
+        self.panel.last_sec = m.now.s;
+        {
+            let assets = DashAssets {
+                avatar: self.panel.avatar_pm.as_ref(),
+                art_small: self.panel.art_small.as_ref(),
+                art_big: self.panel.art_big.as_ref(),
+                icons: &self.icons,
+            };
+            draw_panel(&mut self.panel.cv, &mut self.fonts, &m, &assets);
+            if ring_rect(m.tab).is_some() {
+                self.panel.snapshot = Some(self.panel.cv.pm.clone());
+                draw_dash_ring(&mut self.panel.cv, &mut self.fonts, &m, &assets);
+            } else {
+                self.panel.snapshot = None;
+            }
+        }
+        self.panel.surf.upload(&self.panel.cv.pm);
+    }
+
+    fn panel_present(&self) {
+        let (x, y, a) = self.panel.cur;
+        self.panel.surf.present(self.panel.hwnd, x, y, self.panel.surf.w, self.panel.surf.h, a);
+    }
+
+    /// (Re)build the circular album-art pixmaps when the track's thumbnail changes.
+    fn panel_sync_art(&mut self) {
+        let st = self.media.state();
+        let key = arc_key(&st.thumb);
+        if key == self.panel.art_key {
+            return;
+        }
+        self.panel.art_key = key;
+        let s = self.s;
+        match st.thumb.as_ref().and_then(|t| thumb_to_pixmap(t)) {
+            Some(pm) => {
+                self.panel.art_small = mask_art(&pm, (ring_art_diameter(132.0) * s).round() as u32, None);
+                self.panel.art_big = mask_art(&pm, (ring_art_diameter(300.0) * s).round() as u32, None);
+            }
+            None => {
+                self.panel.art_small = None;
+                self.panel.art_big = None;
+            }
+        }
+    }
+
+    fn toggle_panel(&mut self) {
+        if self.panel.visible {
+            self.close_panel();
+        } else if now_s() - self.panel.closed_at > 0.1 {
+            self.open_panel();
+        }
+    }
+
+    fn open_panel(&mut self) {
+        if !DASH_ENABLED || self.panel.visible {
+            return;
+        }
+        let n = local_now();
+        self.panel.tab = 0;
+        self.panel.cal_y = n.y;
+        self.panel.cal_m = n.mo;
+        self.panel.scroll = 0.0;
+        self.panel.win_hover = None;
+        self.panel.btn_hover = 0;
+        self.panel.display = [0.0; NUM_BARS];
+        self.panel.live = false;
+        self.panel_sync_art();
+        weather_refresh(&self.weather);
+        self.render_panel_full();
+        let wa = work_area();
+        let (pw, ph) = (self.panel.surf.w, self.panel.surf.h);
+        let fx = wa.left + ((wa.right - wa.left) - pw) / 2;
+        let fy = wa.bottom - ph - (10.0 * self.s) as i32;
+        self.panel.final_pos = (fx, fy);
+        self.panel.state = PState::Opening;
+        self.panel.t0 = Instant::now();
+        self.panel.cur = (fx, fy + (32.0 * self.s) as i32, 0);
+        self.panel_present();
+        self.panel.visible = true;
+        unsafe {
+            self.panel.fg_at_open = GetForegroundWindow();
+            ShowWindow(self.panel.hwnd, SW_SHOWNOACTIVATE);
+        }
+        raise_overlay(self.panel.hwnd);
+        set_pop_rect(2, fx, fy, fx + pw, fy + ph);
+        self.sync_hook();
+        self.panel.frame_ms = 1000 / DASH_FPS;
+        unsafe {
+            SetTimer(self.panel.hwnd, ID_ANIM, 16, None);
+            SetTimer(self.panel.hwnd, ID_TICK, 100, None);
+            SetTimer(self.panel.hwnd, ID_FRAME, self.panel.frame_ms, None);
+        }
+        log(&format!("dashboard opened at ({}, {}) size {}x{}", fx, fy, pw, ph));
+    }
+
+    fn close_panel(&mut self) {
+        if !self.panel.visible || self.panel.state == PState::Closing {
+            return;
+        }
+        self.panel.state = PState::Closing;
+        self.panel.t0 = Instant::now();
+        self.hide_preview();
+        unsafe {
+            SetTimer(self.panel.hwnd, ID_ANIM, 16, None);
+        }
+    }
+
+    /// Hide immediately (no animation) and release timers / hook.
+    fn finish_hide_panel(&mut self) {
+        unsafe {
+            for id in [ID_ANIM, ID_TICK, ID_FRAME, ID_PREVIEW, ID_PHIDE] {
+                KillTimer(self.panel.hwnd, id);
+            }
+            ReleaseCapture();
+            ShowWindow(self.panel.hwnd, SW_HIDE);
+        }
+        self.hide_preview();
+        self.panel.state = PState::Hidden;
+        self.panel.visible = false;
+        self.panel.drag_y0 = None;
+        self.panel.tracking = false;
+        self.panel.win_hover = None;
+        self.panel.pending = None;
+        self.panel.snapshot = None;
+        self.panel.closed_at = now_s();
+        clear_pop_rect(2);
+        self.sync_hook();
+        log("dashboard closed");
+    }
+
+    fn anim_step(&mut self) {
+        let el = self.panel.t0.elapsed().as_secs_f32() * 1000.0;
+        let (fx, fy) = self.panel.final_pos;
+        match self.panel.state {
+            PState::Opening => {
+                let p = (el / 260.0).min(1.0);
+                let e = ease_out(p);
+                self.panel.cur = (fx, fy + ((32.0 * self.s) * (1.0 - e)) as i32, (255.0 * e) as u8);
+                self.panel_present();
+                if p >= 1.0 {
+                    self.panel.state = PState::Open;
+                    unsafe {
+                        KillTimer(self.panel.hwnd, ID_ANIM);
+                    }
+                }
+            }
+            PState::Closing => {
+                let p = (el / 180.0).min(1.0);
+                let e = ease_in(p);
+                self.panel.cur = (fx, fy + ((24.0 * self.s) * e) as i32, (255.0 * (1.0 - e)) as u8);
+                self.panel_present();
+                if p >= 1.0 {
+                    self.finish_hide_panel();
+                }
+            }
+            _ => unsafe {
+                KillTimer(self.panel.hwnd, ID_ANIM);
+            },
+        }
+    }
+
+    fn refresh_windows(&mut self) -> bool {
+        let w = list_app_windows();
+        if w == self.panel.wins {
+            return false;
+        }
+        for wi in &w {
+            if !wi.exe.is_empty() && !self.icons.contains_key(&wi.exe) {
+                if let Some(pair) = icon_pair_for_exe(&wi.exe) {
+                    self.icons.insert(wi.exe.clone(), pair);
+                }
+            }
+        }
+        self.panel.wins = w;
+        let ms = max_scroll(self.panel.wins.len());
+        if self.panel.scroll > ms {
+            self.panel.scroll = ms;
+        }
+        self.panel.win_hover = None;
+        self.panel.pending = None;
+        self.hide_preview();
+        true
+    }
+
+    fn panel_tick(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let switched = !self.panel.fg_at_open.is_null() && !fg.is_null() && fg != self.panel.fg_at_open;
+        if esc_down() || switched {
+            self.close_panel();
+            return;
+        }
+        if self.panel.state == PState::Closing {
+            return;
+        }
+        self.panel.tick_n = self.panel.tick_n.wrapping_add(1);
+        let mut redraw = local_now().s != self.panel.last_sec;
+
+        let st = self.media.state();
+        let sig = (st.title.clone(), st.artist.clone(), st.playing, arc_key(&st.thumb));
+        if sig != self.panel.media_sig {
+            self.panel.media_sig = sig;
+            self.panel_sync_art();
+            redraw = true;
+        }
+        if self.panel.tab == 0 {
+            weather_refresh(&self.weather);
+            let wsig = self.weather.lock().map(|g| (g.ver, g.failed)).unwrap_or((0, false));
+            if wsig != self.panel.weather_sig {
+                self.panel.weather_sig = wsig;
+                redraw = true;
+            }
+            if !self.panel.avatar_loaded {
+                let mut take: Option<Thumb> = None;
+                let mut done = false;
+                if let Ok(mut g) = self.avatar.lock() {
+                    done = g.done;
+                    if done {
+                        take = g.thumb.take();
+                    }
+                }
+                if done {
+                    self.panel.avatar_loaded = true;
+                    if let Some(t) = take {
+                        if let Some(pm) = thumb_to_pixmap(&t) {
+                            self.panel.avatar_pm = mask_art(&pm, (80.0 * self.s).round() as u32, None);
+                        }
+                    }
+                    redraw = true;
+                }
+            }
+        }
+        if self.panel.tab == 2 && self.panel.tick_n % 20 == 0 && self.refresh_windows() {
+            redraw = true;
+        }
+        if redraw {
+            self.render_panel_full();
+            self.panel_present();
+        }
+    }
+
+    /// Visualizer ring: only the ring square is redrawn, from a clean snapshot.
+    fn panel_frame(&mut self) {
+        let (target, _vu, fresh) = self.audio.read();
+        let was_live = self.panel.live;
+        if fresh || was_live {
+            let tgt = if fresh { target } else { [0.0; NUM_BARS] };
+            let (rise, fall) = (self.panel.rise, self.panel.fall);
+            let mut mx = 0.0f32;
+            for i in 0..NUM_BARS {
+                let d = self.panel.display[i];
+                let nd = if tgt[i] > d { d + (tgt[i] - d) * rise } else { d * fall };
+                self.panel.display[i] = nd;
+                if nd > mx {
+                    mx = nd;
+                }
+            }
+            self.panel.live = fresh || mx > 0.003;
+            if !self.panel.live {
+                self.panel.display = [0.0; NUM_BARS];
+            }
+            let tab = self.panel.tab;
+            if let Some((x, y, size)) = ring_rect(tab) {
+                let s = self.s;
+                let (x0, y0) = (((x * s) as i32) - 2, ((y * s) as i32) - 2);
+                let (x1, y1) = ((((x + size) * s) as i32) + 2, (((y + size) * s) as i32) + 2);
+                let accent = self.dash_accent;
+                if let Some(snap) = self.panel.snapshot.as_ref() {
+                    copy_region(&mut self.panel.cv.pm, snap, x0, y0, x1, y1);
+                    let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
+                    draw_ring(&mut self.panel.cv, &mut self.fonts, x, y, size, &self.panel.display, art, accent);
+                    self.panel.surf.upload_rows(&self.panel.cv.pm, y0, y1);
+                }
+                self.panel_present();
+            }
+        }
+        let want = if self.panel.live { 1000 / DASH_FPS } else { 120 };
+        if want != self.panel.frame_ms {
+            self.panel.frame_ms = want;
+            unsafe {
+                SetTimer(self.panel.hwnd, ID_FRAME, want, None);
+            }
+        }
+    }
+
+    fn hit_tile(&self, x: f32, y: f32) -> Option<usize> {
+        if !in_rect(VIEW, x, y) {
+            return None;
+        }
+        for i in 0..self.panel.wins.len() {
+            if in_rect(tile_rect(i, self.panel.scroll), x, y) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn set_tab(&mut self, tab: usize) {
+        if tab == self.panel.tab {
+            return;
+        }
+        self.panel.tab = tab;
+        self.panel.win_hover = None;
+        self.panel.btn_hover = 0;
+        self.panel.pending = None;
+        self.hide_preview();
+        unsafe {
+            if tab <= 1 {
+                self.panel.frame_ms = 1000 / DASH_FPS;
+                SetTimer(self.panel.hwnd, ID_FRAME, self.panel.frame_ms, None);
+            } else {
+                KillTimer(self.panel.hwnd, ID_FRAME);
+            }
+        }
+        if tab == 2 {
+            self.panel.scroll = 0.0;
+            let _ = self.refresh_windows();
+        }
+        self.render_panel_full();
+        self.panel_present();
+    }
+
+    fn preview_hover_changed(&mut self, hi: Option<usize>) {
+        unsafe {
+            match hi {
+                Some(i) => {
+                    KillTimer(self.panel.hwnd, ID_PHIDE);
+                    self.panel.pending = Some(i);
+                    if self.preview.visible {
+                        self.show_preview(i); // already previewing: switch instantly, like the taskbar
+                    } else {
+                        SetTimer(self.panel.hwnd, ID_PREVIEW, PREVIEW_DELAY.as_millis() as u32, None);
+                    }
+                }
+                None => {
+                    KillTimer(self.panel.hwnd, ID_PREVIEW);
+                    self.panel.pending = None;
+                    SetTimer(self.panel.hwnd, ID_PHIDE, 150, None);
+                }
+            }
+        }
+    }
+
+    fn panel_down(&mut self, x: f32, y: f32) {
+        if y >= PANEL_H - 23.0 {
+            self.panel.drag_y0 = Some(y); // handle bar: click or drag down to close
+        } else if y < TABS_BOTTOM {
+            let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 3.0)) as i32).clamp(0, 2) as usize;
+            self.set_tab(tab);
+        } else if self.panel.tab <= 1 {
+            let l = media_layout(self.panel.tab == 1);
+            for (i, r) in media_btn_rects(&l).iter().enumerate() {
+                if in_rect(*r, x, y) {
+                    let cmd = match i {
+                        0 => MediaCmd::Prev,
+                        1 => MediaCmd::Toggle,
+                        _ => MediaCmd::Next,
+                    };
+                    self.media.command(cmd);
+                }
+            }
+            if self.panel.tab == 0 && (in_rect(cal_prev_rect(), x, y) || in_rect(cal_next_rect(), x, y)) {
+                let delta: i32 = if in_rect(cal_prev_rect(), x, y) { -1 } else { 1 };
+                let m0 = self.panel.cal_m as i32 - 1 + delta;
+                self.panel.cal_y += m0.div_euclid(12);
+                self.panel.cal_m = (m0.rem_euclid(12) + 1) as u32;
+                self.render_panel_full();
+                self.panel_present();
+            }
+        } else if let Some(i) = self.hit_tile(x, y) {
+            let hw = self.panel.wins[i].hwnd;
+            self.finish_hide_panel();
+            focus_window(hw);
+        }
+    }
+
+    fn panel_move(&mut self, x: f32, y: f32) {
+        if let Some(y0) = self.panel.drag_y0 {
+            if y - y0 > 24.0 {
+                self.panel.drag_y0 = None;
+                self.close_panel();
+            }
+            return;
+        }
+        match self.panel.tab {
+            0 | 1 => {
+                let l = media_layout(self.panel.tab == 1);
+                let mut hv = 0;
+                for (i, r) in media_btn_rects(&l).iter().enumerate() {
+                    if in_rect(*r, x, y) {
+                        hv = i as i32 + 1;
+                    }
+                }
+                if hv != self.panel.btn_hover {
+                    self.panel.btn_hover = hv;
+                    self.render_panel_full();
+                    self.panel_present();
+                }
+            }
+            _ => {
+                let hi = self.hit_tile(x, y);
+                if hi != self.panel.win_hover {
+                    self.panel.win_hover = hi;
+                    self.render_panel_full();
+                    self.panel_present();
+                    self.preview_hover_changed(hi);
+                }
+            }
+        }
+    }
+
+    fn panel_up(&mut self) {
+        if self.panel.drag_y0.take().is_some() {
+            self.close_panel(); // released without dragging = plain click on the handle
+        }
+    }
+
+    fn panel_wheel(&mut self, delta: f32) {
+        if self.panel.tab == 2 {
+            let ms = max_scroll(self.panel.wins.len());
+            let ns = (self.panel.scroll - delta / 120.0 * 48.0).clamp(0.0, ms);
+            if ns != self.panel.scroll {
+                self.panel.scroll = ns;
+                self.panel.win_hover = None;
+                self.hide_preview();
+                self.render_panel_full();
+                self.panel_present();
+            }
+        }
+    }
+
+    fn panel_leave(&mut self) {
+        if self.panel.drag_y0.take().is_some() {
+            self.close_panel(); // handle dragged out of the panel
+            return;
+        }
+        let had = self.panel.win_hover.is_some() || self.panel.btn_hover != 0;
+        self.panel.win_hover = None;
+        self.panel.btn_hover = 0;
+        if self.panel.tab == 2 {
+            self.preview_hover_changed(None);
+        }
+        if had && self.panel.visible {
+            self.render_panel_full();
+            self.panel_present();
+        }
+    }
+
+    fn panel_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let s = self.s;
+        match msg {
+            WM_TIMER => {
+                if wp == ID_ANIM {
+                    self.anim_step();
+                } else if wp == ID_TICK {
+                    self.panel_tick();
+                } else if wp == ID_FRAME {
+                    self.panel_frame();
+                } else if wp == ID_PREVIEW {
+                    unsafe {
+                        KillTimer(self.panel.hwnd, ID_PREVIEW);
+                    }
+                    if let Some(i) = self.panel.pending {
+                        self.show_preview(i);
+                    }
+                } else if wp == ID_PHIDE {
+                    unsafe {
+                        KillTimer(self.panel.hwnd, ID_PHIDE);
+                    }
+                    self.hide_preview();
+                }
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (px, py) = mouse_xy(lp);
+                self.panel_down(px as f32 / s, py as f32 / s);
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                let (px, py) = mouse_xy(lp);
+                self.panel_move(px as f32 / s, py as f32 / s);
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.panel_leave();
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                self.panel_up();
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32;
+                self.panel_wheel(delta);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // live window preview (DWM thumbnail) shown above the dashboard
+    // ------------------------------------------------------------------------------------
+    fn drop_preview_thumb(&mut self) {
+        if self.preview.thumb != 0 {
+            unsafe {
+                DwmUnregisterThumbnail(self.preview.thumb);
+            }
+            self.preview.thumb = 0;
+        }
+    }
+
+    fn hide_preview(&mut self) {
+        self.drop_preview_thumb();
+        self.panel.preview_idx = None;
+        if self.preview.visible {
+            unsafe {
+                ShowWindow(self.preview.hwnd, SW_HIDE);
+            }
+            self.preview.visible = false;
+        }
+    }
+
+    fn show_preview(&mut self, idx: usize) {
+        let w = match self.panel.wins.get(idx) {
+            Some(w) => w.clone(),
+            None => return,
+        };
+        let s = self.s;
+        let (px, py) = self.panel.final_pos;
+        let tile = tile_rect(idx, self.panel.scroll);
+        let anchor_x = px as f32 + (tile.0 + tile.2 / 2.0) * s;
+        let avail_h = py as f32 / s - 14.0 - PV_HEAD - 2.0 * PV_PAD;
+        let max_h = PV_MAX_H.min(avail_h);
+        if max_h < 80.0 {
+            self.hide_preview();
+            return; // no room above the dashboard on this screen
+        }
+        self.drop_preview_thumb();
+        let (mut tw, mut th) = (240.0f32, 135.0f32);
+        let mut note = String::new();
+        unsafe {
+            if IsIconic(w.hwnd as HWND) != 0 {
+                note = "Minimized".to_string();
+            } else {
+                let mut h: isize = 0;
+                if DwmRegisterThumbnail(self.preview.hwnd, w.hwnd as HWND, &mut h) == 0 && h != 0 {
+                    let mut size = SIZE { cx: 0, cy: 0 };
+                    if DwmQueryThumbnailSourceSize(h, &mut size) == 0 && size.cx > 0 && size.cy > 0 {
+                        self.preview.thumb = h;
+                        self.preview.src = (size.cx, size.cy);
+                        let (lw, lh) = (size.cx as f32 / s, size.cy as f32 / s);
+                        let sc = (PV_MAX_W / lw).min(max_h / lh).min(1.5);
+                        tw = (lw * sc).max(120.0);
+                        th = (lh * sc).max(70.0);
+                    } else {
+                        DwmUnregisterThumbnail(h);
+                    }
+                }
+                if self.preview.thumb == 0 {
+                    note = "Preview unavailable".to_string();
+                }
+            }
+        }
+        let (wl, hl) = (tw + 2.0 * PV_PAD, th + PV_HEAD + 2.0 * PV_PAD);
+        let (wp, hp) = (((wl * s).ceil() as i32).min(self.preview.surf.w), ((hl * s).ceil() as i32).min(self.preview.surf.h));
+        let x = self.screen_clamp_x((anchor_x - wp as f32 / 2.0) as i32, wp);
+        let y = py - hp - (8.0 * s) as i32;
+        self.preview.w = wp;
+        self.preview.h = hp;
+        self.preview.box_l = (PV_PAD, PV_HEAD + PV_PAD, tw, th);
+        {
+            let icon = self.icons.get(&w.exe).map(|p| &p.0);
+            draw_preview(&mut self.preview.cv, &mut self.fonts, wl, hl, &w.title, icon, &note);
+        }
+        self.preview.surf.upload(&self.preview.cv.pm);
+        unsafe {
+            SetWindowPos(self.preview.hwnd, HWND_TOPMOST, x, y, wp, hp, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.preview.hwnd, null(), 0);
+            UpdateWindow(self.preview.hwnd);
+        }
+        self.preview.visible = true;
+        self.panel.preview_idx = Some(idx);
+        self.apply_preview_thumb();
+    }
+
+    fn apply_preview_thumb(&mut self) {
+        if self.preview.thumb == 0 {
+            return;
+        }
+        let k = self.s;
+        let (sw, sh) = (self.preview.src.0 as f32 / k, self.preview.src.1 as f32 / k);
+        let (bx, by, bw, bh) = self.preview.box_l;
+        let sc = (bw / sw).min(bh / sh);
+        let (dw, dh) = (sw * sc, sh * sc);
+        let (dx, dy) = (bx + (bw - dw) / 2.0, by + (bh - dh) / 2.0);
+        unsafe {
+            let mut props: DWM_THUMBNAIL_PROPERTIES = mem::zeroed();
+            props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
+            props.rcDestination = RECT { left: (dx * k) as i32, top: (dy * k) as i32, right: ((dx + dw) * k) as i32, bottom: ((dy + dh) * k) as i32 };
+            props.opacity = 255;
+            props.fVisible = 1;
+            props.fSourceClientAreaOnly = 0;
+            DwmUpdateThumbnailProperties(self.preview.thumb, &props);
+        }
+    }
+
+    fn preview_msg(&mut self, msg: u32) -> Option<LRESULT> {
+        match msg {
+            WM_NCHITTEST => Some(HTTRANSPARENT as LRESULT), // the preview never takes the mouse
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => unsafe {
+                let mut ps: PAINTSTRUCT = mem::zeroed();
+                let hdc = BeginPaint(self.preview.hwnd, &mut ps);
+                BitBlt(hdc, 0, 0, self.preview.w, self.preview.h, self.preview.surf.dc, 0, 0, SRCCOPY);
+                EndPaint(self.preview.hwnd, &ps);
+                Some(0)
+            },
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // dispatch / shutdown
+    // ------------------------------------------------------------------------------------
+    fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        // with the global hook active it owns all mouse input; ignore window-level mouse messages
+        let is_mouse = (0x0200..=0x020E).contains(&msg) || msg == WM_MOUSELEAVE; // WM_MOUSEFIRST..=WM_MOUSELAST
+        if is_mouse && !self.mouse_hook.is_null() && hwnd != self.preview.hwnd {
+            return Some(0);
+        }
+        if hwnd == self.pill.hwnd {
+            self.pill_msg(msg, wp, lp)
+        } else if hwnd == self.popup.hwnd {
+            self.popup_msg(msg, lp)
+        } else if hwnd == self.quit.hwnd {
+            self.quit_msg(msg, lp)
+        } else if hwnd == self.dock.hwnd {
+            self.dock_msg(msg, wp)
+        } else if hwnd == self.panel.hwnd {
+            self.panel_msg(msg, wp, lp)
+        } else if hwnd == self.preview.hwnd {
+            self.preview_msg(msg)
+        } else {
+            None
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        log("shutting down");
+        self.hide_preview();
+        unsafe {
+            for id in [ID_TICK, ID_TOP, ID_TOP2] {
+                KillTimer(self.pill.hwnd, id);
+            }
+            UnregisterHotKey(self.pill.hwnd, HOTKEY_ID);
+            if !self.event_hook.is_null() {
+                UnhookWinEvent(self.event_hook);
+                self.event_hook = null_mut();
+            }
+            if !self.mouse_hook.is_null() {
+                UnhookWindowsHookEx(self.mouse_hook);
+                self.mouse_hook = null_mut();
+            }
+            for h in [self.pill.hwnd, self.popup.hwnd, self.quit.hwnd, self.dock.hwnd, self.panel.hwnd, self.preview.hwnd] {
+                ShowWindow(h, SW_HIDE);
+                SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+            }
+        }
+        self.audio.stop();
+        self.media.stop();
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
+
+    let handled = APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().and_then(|app| app.handle(hwnd, msg, wp, lp)),
+        Err(_) => None,
+    });
+
+    match handled {
+        Some(r) => r,
+        None => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ============================================================================
+// STARTUP
+// ============================================================================
+unsafe fn create_overlay(cls: *const u16, hinst: HINSTANCE, layered: bool, w: i32, h: i32) -> HWND {
+    let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if layered {
+        ex |= WS_EX_LAYERED;
+    }
+    CreateWindowExW(ex, cls, null(), WS_POPUP, 0, 0, w, h, null_mut(), null_mut(), hinst, null())
+}
+
+fn build_app() -> Result<App, String> {
+    unsafe {
+        SetProcessDPIAware();
+        let s = (GetDpiForSystem() as f32 / 96.0).max(1.0);
+        let hinst = GetModuleHandleW(null());
+        let cls = wide("TaskbarMediaRs");
+        let mut wc: WNDCLASSW = mem::zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = cls.as_ptr();
+        wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        if RegisterClassW(&wc) == 0 {
+            return Err(format!("RegisterClassW failed (error {})", GetLastError()));
+        }
+        let (scr_w, scr_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let fonts = Fonts::load()?;
+        let ceil = |v: f32| (v * s).ceil() as i32;
+
+        let (pill_w, pill_h) = (ceil(340.0), ceil(80.0));
+        let (pop_w, pop_h) = (ceil(POPUP_W), ceil(POPUP_H));
+        let (q_w, q_h) = (ceil(QUIT_W), ceil(QUIT_H));
+        let (dock_w, dock_h) = (ceil(DASH_HOT_W), ceil(DOCK_H));
+        let (pan_w, pan_h) = (ceil(PANEL_W), ceil(PANEL_H));
+        let (pv_w, pv_h) = (ceil(PV_MAX_W + 2.0 * PV_PAD), ceil(PV_MAX_H + PV_HEAD + 2.0 * PV_PAD));
+
+        let h_pill = create_overlay(cls.as_ptr(), hinst, true, pill_w, pill_h);
+        let h_pop = create_overlay(cls.as_ptr(), hinst, true, pop_w, pop_h);
+        let h_quit = create_overlay(cls.as_ptr(), hinst, true, q_w, q_h);
+        let h_dock = create_overlay(cls.as_ptr(), hinst, true, dock_w, dock_h);
+        let h_panel = create_overlay(cls.as_ptr(), hinst, true, pan_w, pan_h);
+        let h_prev = create_overlay(cls.as_ptr(), hinst, false, pv_w, pv_h);
+        for h in [h_pill, h_pop, h_quit, h_dock, h_panel, h_prev] {
+            if h.is_null() {
+                return Err(format!("CreateWindowExW failed (error {})", GetLastError()));
+            }
+        }
+
+        let accent = windows_accent();
+        let dash_accent = readable_accent(accent);
+        let k = SMOOTHNESS / 100.0;
+        let r = 60.0 / DASH_FPS.max(1) as f32;
+        let long_ago = now_s() - 1.0e9;
+        let past = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+
+        let weather = Arc::new(Mutex::new(WeatherShared { data: None, ver: 0, failed: false, busy: false, next: Instant::now() }));
+        let avatar = Arc::new(Mutex::new(AvatarShared { thumb: None, done: false }));
+        spawn_avatar(avatar.clone());
+
+        Ok(App {
+            s,
+            scr_w,
+            scr_h,
+            accent,
+            dash_accent,
+            fonts,
+            media: spawn_media(),
+            audio: spawn_audio(),
+            pill: PillWin {
+                hwnd: h_pill,
+                surf: Surface::new(pill_w, pill_h),
+                cv: Canvas::new(pill_w, pill_h, s),
+                visible: false,
+                w_cur: 24.0,
+                anim_from: 24.0,
+                anim_to: 24.0,
+                anim_end: -1.0,
+                anim_t0: Instant::now(),
+                animating: false,
+                pill_h: 32.0,
+                anchored: false,
+                anchor_x: 0.0,
+                base_y: 0.0,
+                last_pos: None,
+                display: [0.0; NUM_BARS],
+                bars_visible: false,
+                peeking: false,
+                peek_until: 0.0,
+                text: String::new(),
+                shown_text: String::new(),
+                text_w: 0.0,
+                paint_text: String::new(),
+                paint_vis: false,
+                last_active: long_ago,
+                vu: 0.0,
+                live: false,
+                prev_live: false,
+                st: MediaState::empty(),
+                st_t: -1.0,
+                popup_t: 0.0,
+                tick_ms: IDLE_TICK_MS,
+                fast_ms: (1000 / FRAMERATE.max(1)).max(1),
+                rise: 1.0 - 0.7 * k,
+                fall: 0.70 + 0.30 * k,
+            },
+            popup: PopupWin {
+                hwnd: h_pop,
+                surf: Surface::new(pop_w, pop_h),
+                cv: Canvas::new(pop_w, pop_h, s),
+                visible: false,
+                closed_at: long_ago,
+                hover: 0,
+                tracking: false,
+                sig: None,
+                thumb_key: usize::MAX,
+                thumb_pm: None,
+                pos: (0, 0),
+                w: pop_w,
+                h: pop_h,
+            },
+            quit: QuitWin {
+                hwnd: h_quit,
+                surf: Surface::new(q_w, q_h),
+                cv: Canvas::new(q_w, q_h, s),
+                visible: false,
+                closed_at: long_ago,
+                hover: false,
+                tracking: false,
+                pos: (0, 0),
+                w: q_w,
+                h: q_h,
+            },
+            dock: DockWin {
+                hwnd: h_dock,
+                surf: Surface::new(dock_w, dock_h),
+                cv: Canvas::new(dock_w, dock_h, s),
+                x: (scr_w - dock_w) / 2,
+                y: scr_h - dock_h,
+                w: dock_w,
+                h: dock_h,
+                visible: false,
+                tracking: false,
+                dwell: None,
+                progress: 0.0,
+                logged_move: false,
+            },
+            panel: PanelWin {
+                hwnd: h_panel,
+                surf: Surface::new(pan_w, pan_h),
+                cv: Canvas::new(pan_w, pan_h, s),
+                state: PState::Hidden,
+                t0: Instant::now(),
+                final_pos: (0, 0),
+                cur: (0, 0, 0),
+                visible: false,
+                tab: 0,
+                cal_y: 2026,
+                cal_m: 1,
+                last_sec: 99,
+                closed_at: long_ago,
+                drag_y0: None,
+                tracking: false,
+                fg_at_open: null_mut(),
+                display: [0.0; NUM_BARS],
+                live: false,
+                frame_ms: 1000 / DASH_FPS.max(1),
+                rise: 1.0 - (0.7 * k).powf(r),
+                fall: (0.70 + 0.30 * k).powf(r),
+                snapshot: None,
+                avatar_pm: None,
+                avatar_loaded: false,
+                art_small: None,
+                art_big: None,
+                art_key: usize::MAX,
+                wins: Vec::new(),
+                win_hover: None,
+                scroll: 0.0,
+                btn_hover: 0,
+                pending: None,
+                preview_idx: None,
+                media_sig: (String::new(), String::new(), false, 0),
+                weather_sig: (0, false),
+                tick_n: 0,
+            },
+            preview: PreviewWin {
+                hwnd: h_prev,
+                surf: Surface::new(pv_w, pv_h),
+                cv: Canvas::new(pv_w, pv_h, s),
+                visible: false,
+                thumb: 0,
+                src: (0, 0),
+                w: pv_w,
+                h: pv_h,
+                box_l: (0.0, 0.0, 0.0, 0.0),
+            },
+            cpu: CpuMeter::new(),
+            stats: Stats { t: past, ram: (0.0, 0.0, 0.0), cpu: 0.0, uptime: String::new() },
+            weather,
+            avatar,
+            user: std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string()),
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            icons: HashMap::new(),
+            mouse_hook: null_mut(),
+            event_hook: null_mut(),
+            closing: false,
+        })
+    }
+}
+
+fn main() {
+    START.get_or_init(Instant::now);
+    init_log();
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("panic: {}", info);
+        log(&msg);
+        message_box("Taskbar Media - crashed", &msg);
+    }));
+    log("=== taskbar media (rust) starting ===");
+
+    unsafe {
+        // single instance
+        let name = wide("Local\\TaskbarMediaRs.Single");
+        let _mutex = CreateMutexW(null(), 0, name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            log("already running - exiting");
+            return;
+        }
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+
+    let app = match build_app() {
+        Ok(a) => a,
+        Err(e) => {
+            log(&format!("startup failed: {}", e));
+            message_box("Taskbar Media", &e);
+            return;
+        }
+    };
+    APP.with(|c| {
+        *c.borrow_mut() = Some(app);
+    });
+    APP.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(a) = g.as_mut() {
+                a.start();
+            }
+        }
+    });
+
+    unsafe {
+        let mut msg: MSG = mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    APP.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(a) = g.as_mut() {
+                a.shutdown();
+            }
+        }
+    });
+    log("exited cleanly");
+}
