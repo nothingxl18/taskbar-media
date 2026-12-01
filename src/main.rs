@@ -88,6 +88,10 @@ const DASH_HOT_W: f32 = 240.0;
 const DOCK_H: f32 = 10.0;
 const DASH_FPS: u32 = 30;
 const PREVIEW_DELAY: Duration = Duration::from_millis(400);
+const SHOW_HOSTNAME: bool = false; // show the PC name (e.g. DESKTOP-XXXX) on the profile card
+const INTRO_TOTAL: f32 = 0.10 + 5.0 * 0.075 + 0.45; // seconds until every widget has slid in
+const CLOSE_T: f32 = 0.34; // seconds the closing animation takes
+const BRAND: Rgba = [111, 168, 220, 255]; // logo colour
 const WEATHER_LAT: f64 = 23.8103; // <-- set to your city's latitude
 const WEATHER_LON: f64 = 90.4125; // <-- set to your city's longitude
 const WEATHER_FAHRENHEIT: bool = false;
@@ -180,6 +184,14 @@ fn ease_out(p: f32) -> f32 {
 
 fn ease_in(p: f32) -> f32 {
     p * p * p
+}
+
+/// Ease-out with a small overshoot (springy settle).
+fn ease_out_back(p: f32) -> f32 {
+    let c1 = 1.70158f32;
+    let c3 = c1 + 1.0;
+    let q = p - 1.0;
+    1.0 + c3 * q * q * q + c1 * q * q
 }
 
 fn with_alpha(c: Rgba, a: u8) -> Rgba {
@@ -506,16 +518,17 @@ impl Fonts {
         }
         let px = size * cv.s;
         let w = self.width(1.0, id, px, s);
+        let xs = (x + cv.ox) * cv.s;
         let mut pen = match al {
-            Al::L => x * cv.s,
-            Al::C => x * cv.s - w / 2.0,
-            Al::R => x * cv.s - w,
+            Al::L => xs,
+            Al::C => xs - w / 2.0,
+            Al::R => xs - w,
         };
         let (asc, desc) = self.font(id).horizontal_line_metrics(px).map(|m| (m.ascent, m.descent)).unwrap_or((px * 0.8, -px * 0.2));
-        let baseline = yc * cv.s + (asc + desc) / 2.0;
+        let baseline = (yc + cv.oy) * cv.s + (asc + desc) / 2.0;
         let (pw, ph) = (cv.pm.width() as i32, cv.pm.height() as i32);
         let clip = cv.clip;
-        let a_c = col[3] as f32 / 255.0;
+        let a_c = col[3] as f32 / 255.0 * cv.alpha;
         let data = cv.pm.data_mut();
         for ch in s.chars() {
             let g = self.glyph(id, ch, px);
@@ -566,6 +579,9 @@ struct Canvas {
     s: f32,
     mask: Option<Mask>,
     clip: Option<(i32, i32, i32, i32)>, // physical x0,y0,x1,y1
+    ox: f32,                            // logical offset applied to everything drawn (widget animation)
+    oy: f32,
+    alpha: f32,                         // opacity applied to everything drawn (widget animation)
 }
 
 fn paint(c: Rgba) -> Paint<'static> {
@@ -594,16 +610,33 @@ fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 
 impl Canvas {
     fn new(w: i32, h: i32, s: f32) -> Canvas {
-        Canvas { pm: Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("pixmap"), s, mask: None, clip: None }
+        Canvas { pm: Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("pixmap"), s, mask: None, clip: None, ox: 0.0, oy: 0.0, alpha: 1.0 }
     }
 
     fn clear(&mut self) {
         self.pm.fill(Color::TRANSPARENT);
     }
 
+    /// Until `reset_anim`, everything drawn is moved down by `dy` logical px and drawn at `alpha` opacity.
+    fn set_anim(&mut self, dy: f32, alpha: f32) {
+        self.oy = dy;
+        self.alpha = alpha.clamp(0.0, 1.0);
+    }
+
+    fn reset_anim(&mut self) {
+        self.ox = 0.0;
+        self.oy = 0.0;
+        self.alpha = 1.0;
+    }
+
+    fn fade(&self, c: Rgba) -> Rgba {
+        [c[0], c[1], c[2], (c[3] as f32 * self.alpha).round() as u8]
+    }
+
     /// Clip all following drawing to a logical rectangle.
     fn set_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let s = self.s;
+        let (x, y) = (x + self.ox, y + self.oy);
         let (x0, y0, x1, y1) = ((x * s) as i32, (y * s) as i32, ((x + w) * s) as i32, ((y + h) * s) as i32);
         self.clip = Some((x0, y0, x1, y1));
         if let Some(mut m) = Mask::new(self.pm.width(), self.pm.height()) {
@@ -626,16 +659,19 @@ impl Canvas {
     }
 
     fn fill(&mut self, p: &Path, c: Rgba) {
+        let c = self.fade(c);
         self.pm.fill_path(p, &paint(c), FillRule::Winding, Transform::identity(), self.mask.as_ref());
     }
 
     fn stroke(&mut self, p: &Path, c: Rgba, width: f32) {
+        let c = self.fade(c);
         let st = self.stroke_style(width);
         self.pm.stroke_path(p, &paint(c), &st, Transform::identity(), self.mask.as_ref());
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
         let s = self.s;
+        let (x, y) = (x + self.ox, y + self.oy);
         if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, 0.0) {
             self.fill(&p, c);
         }
@@ -643,6 +679,7 @@ impl Canvas {
 
     fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
         let s = self.s;
+        let (x, y) = (x + self.ox, y + self.oy);
         if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, r * s) {
             self.fill(&p, c);
         }
@@ -650,6 +687,7 @@ impl Canvas {
 
     fn rrect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
         let s = self.s;
+        let (x, y) = (x + self.ox, y + self.oy);
         if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, r * s) {
             self.stroke(&p, c, width);
         }
@@ -657,6 +695,7 @@ impl Canvas {
 
     fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
         let s = self.s;
+        let (cx, cy) = (cx + self.ox, cy + self.oy);
         if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, r * s) {
             self.fill(&p, c);
         }
@@ -664,6 +703,7 @@ impl Canvas {
 
     fn circle_stroke(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: Rgba) {
         let s = self.s;
+        let (cx, cy) = (cx + self.ox, cy + self.oy);
         if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, r * s) {
             self.stroke(&p, c, width);
         }
@@ -672,6 +712,7 @@ impl Canvas {
     /// Arc from `start_deg` sweeping clockwise by `sweep_deg` (0 = 3 o'clock, -90 = 12 o'clock).
     fn arc(&mut self, cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, width: f32, c: Rgba) {
         let s = self.s;
+        let (cx, cy) = (cx + self.ox, cy + self.oy);
         let steps = ((sweep_deg.abs() / 4.0) as usize).max(2);
         let mut pb = PathBuilder::new();
         for i in 0..=steps {
@@ -690,6 +731,7 @@ impl Canvas {
 
     fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
         let s = self.s;
+        let (x0, y0, x1, y1) = (x0 + self.ox, y0 + self.oy, x1 + self.ox, y1 + self.oy);
         let mut pb = PathBuilder::new();
         pb.move_to(x0 * s, y0 * s);
         pb.line_to(x1 * s, y1 * s);
@@ -700,8 +742,9 @@ impl Canvas {
 
     /// Draw a pre-rendered pixmap with its top-left at logical (x, y).
     fn blit(&mut self, src: &Pixmap, x: f32, y: f32) {
-        let (px, py) = ((x * self.s).round() as i32, (y * self.s).round() as i32);
-        self.pm.draw_pixmap(px, py, src.as_ref(), &PixmapPaint::default(), Transform::identity(), self.mask.as_ref());
+        let (px, py) = (((x + self.ox) * self.s).round() as i32, ((y + self.oy) * self.s).round() as i32);
+        let paint = PixmapPaint { opacity: self.alpha, ..PixmapPaint::default() };
+        self.pm.draw_pixmap(px, py, src.as_ref(), &paint, Transform::identity(), self.mask.as_ref());
     }
 }
 
@@ -1135,6 +1178,7 @@ struct MediaState {
     pos_at: Instant,
     rate: f64,
     source: String,
+    start: f64, // timeline start (seconds); seek targets are start + position
 }
 
 impl MediaState {
@@ -1150,6 +1194,7 @@ impl MediaState {
             pos_at: Instant::now(),
             rate: 1.0,
             source: String::new(),
+            start: 0.0,
         }
     }
 }
@@ -1159,6 +1204,7 @@ enum MediaCmd {
     Prev,
     Toggle,
     Next,
+    Seek(f64), // absolute timeline position in seconds
 }
 
 struct MediaHandle {
@@ -1177,6 +1223,15 @@ impl MediaHandle {
 
     fn command(&self, c: MediaCmd) {
         let _ = self.tx.send(c);
+    }
+
+    /// Jump to an absolute timeline position (seconds). The displayed position updates immediately.
+    fn seek(&self, abs_secs: f64) {
+        if let Ok(mut g) = self.state.lock() {
+            g.position = (abs_secs - g.start).max(0.0);
+            g.pos_at = Instant::now();
+        }
+        let _ = self.tx.send(MediaCmd::Seek(abs_secs));
     }
 
     fn stop(&self) {
@@ -1269,9 +1324,10 @@ fn poll_session(
         rate = 1.0;
     }
 
-    let (mut position, mut duration) = (0.0f64, 0.0f64);
+    let (mut position, mut duration, mut start_out) = (0.0f64, 0.0f64, 0.0f64);
     if let Ok(tl) = s.GetTimelineProperties() {
         let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
+        start_out = start;
         let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
         let pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64 / 1e7;
         duration = (end - start).max(0.0);
@@ -1289,7 +1345,7 @@ fn poll_session(
         }
     }
     let source = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-    Ok(MediaState { has_session: true, title, artist, playing, thumb: thumb.clone(), position, duration, pos_at: Instant::now(), rate, source })
+    Ok(MediaState { has_session: true, title, artist, playing, thumb: thumb.clone(), position, duration, pos_at: Instant::now(), rate, source, start: start_out })
 }
 
 fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager, cmd: MediaCmd) {
@@ -1298,6 +1354,7 @@ fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportContro
             MediaCmd::Prev => s.TrySkipPreviousAsync().and_then(|a| a.get()),
             MediaCmd::Next => s.TrySkipNextAsync().and_then(|a| a.get()),
             MediaCmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
+            MediaCmd::Seek(secs) => s.TryChangePlaybackPositionAsync((secs * 1e7) as i64).and_then(|a| a.get()),
         };
         if let Err(e) = r {
             log(&format!("media command failed: {}", e));
@@ -1892,10 +1949,11 @@ impl Canvas {
         let s = self.s;
         let mut pb = PathBuilder::new();
         for (i, p) in pts.iter().enumerate() {
+            let (x, y) = ((p.0 + self.ox) * s, (p.1 + self.oy) * s);
             if i == 0 {
-                pb.move_to(p.0 * s, p.1 * s);
+                pb.move_to(x, y);
             } else {
-                pb.line_to(p.0 * s, p.1 * s);
+                pb.line_to(x, y);
             }
         }
         pb.close();
@@ -1907,8 +1965,8 @@ impl Canvas {
     /// Draw a square pixmap scaled to `size` logical px with its top-left at (x, y).
     fn blit_scaled(&mut self, src: &Pixmap, x: f32, y: f32, size: f32) {
         let sc = size * self.s / src.width() as f32;
-        let (px, py) = ((x * self.s).round(), (y * self.s).round());
-        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        let (px, py) = (((x + self.ox) * self.s).round(), ((y + self.oy) * self.s).round());
+        let paint = PixmapPaint { quality: FilterQuality::Bilinear, opacity: self.alpha, ..PixmapPaint::default() };
         self.pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_row(sc, 0.0, 0.0, sc, px, py), self.mask.as_ref());
     }
 }
@@ -1972,11 +2030,17 @@ struct PopupView {
     frac: f32,
     vu: f32,
     hover: i32, // 0 none, 1 prev, 2 play, 3 next
+    knob: bool, // show the seek knob (hovering / dragging the bar)
     accent: Rgba,
 }
 
 fn popup_btn_rects() -> [(f32, f32, f32, f32); 3] {
     [(151.5, 76.0, 26.0, 26.0), (183.5, 74.0, 30.0, 30.0), (219.5, 76.0, 26.0, 26.0)]
+}
+
+/// Clickable area of the popup's progress bar (logical px), taller than the bar itself.
+fn popup_prog_rect() -> (f32, f32, f32, f32) {
+    (62.0, 110.0, 211.0, 22.0)
 }
 
 fn draw_popup(cv: &mut Canvas, f: &mut Fonts, v: &PopupView, thumb: Option<&Pixmap>) {
@@ -2025,6 +2089,9 @@ fn draw_popup(cv: &mut Canvas, f: &mut Fonts, v: &PopupView, thumb: Option<&Pixm
     if v.frac > 0.0 {
         cv.rrect(68.0, 119.0, (199.0 * v.frac.clamp(0.0, 1.0)).max(4.0), 4.0, 2.0, v.accent);
     }
+    if v.knob {
+        cv.circle(68.0 + 199.0 * v.frac.clamp(0.0, 1.0), 121.0, 5.5, P_WHITE);
+    }
     f.draw(cv, FontId::Ui, 11.0, 275.0, 121.0, &v.dur_txt, P_SUB, Al::L);
 }
 
@@ -2036,11 +2103,29 @@ fn quit_btn_rect() -> (f32, f32, f32, f32) {
     (26.0, 75.0, 200.0, 32.0)
 }
 
+/// The project logo mark (visualizer ring + play button), drawn small for UI use.
+fn draw_logo(cv: &mut Canvas, cx: f32, cy: f32, size: f32) {
+    let r = size / 2.0;
+    let half = [0.45f32, 0.75, 0.5, 0.85, 0.65, 0.95, 0.5, 0.7, 0.4];
+    let n = half.len() * 2;
+    for i in 0..n {
+        let v = if i < half.len() { half[i] } else { half[n - 1 - i] };
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
+        let r0 = r * 0.66;
+        let r1 = r0 + r * 0.34 * v;
+        cv.line(cx + a.cos() * r0, cy + a.sin() * r0, cx + a.cos() * r1, cy + a.sin() * r1, (size * 0.07).max(1.2), BRAND);
+    }
+    cv.circle(cx, cy, r * 0.54, [16, 26, 44, 255]);
+    cv.circle_stroke(cx, cy, r * 0.54, (size * 0.04).max(0.8), BRAND);
+    cv.polygon(&[(cx - r * 0.16, cy - r * 0.24), (cx - r * 0.16, cy + r * 0.24), (cx + r * 0.28, cy)], [142, 193, 240, 255]);
+}
+
 fn draw_quit(cv: &mut Canvas, f: &mut Fonts, hover: bool) {
     cv.clear();
     cv.rrect(12.0, 12.0, 228.0, 109.0, 12.0, P_BG);
     cv.rrect_stroke(12.5, 12.5, 227.0, 108.0, 12.0, 1.0, P_BORDER);
-    f.draw(cv, FontId::Bold, 13.0, 26.0, 35.0, "Taskbar Media", P_FG, Al::L);
+    draw_logo(cv, 38.0, 35.0, 24.0);
+    f.draw(cv, FontId::Bold, 13.0, 56.0, 35.0, "Taskbar Media", P_FG, Al::L);
     f.draw(cv, FontId::Ui, 11.0, 26.0, 60.0, "Closes the widget and audio capture", P_SUB, Al::L);
     let b = quit_btn_rect();
     cv.rrect(b.0, b.1, b.2, b.3, 8.0, if hover { [239, 68, 68, 56] } else { [255, 255, 255, 15] });
@@ -2273,6 +2358,33 @@ struct DashModel {
     win_hover: Option<usize>,
     scroll: f32,
     btn_hover: i32, // 0 none, 1 prev, 2 play, 3 next (media buttons of the visible tab)
+    seek_frac: Option<f32>, // Some(..) while dragging the progress bar
+    prog_hover: bool,
+    intro: f32, // seconds since the dashboard (or tab) opened; 99 when finished
+    outro: f32, // seconds since closing started; negative when not closing
+}
+
+/// Clickable area of the media progress bar (logical px), taller than the bar itself.
+fn dash_prog_rect(big: bool) -> (f32, f32, f32, f32) {
+    let l = media_layout(big);
+    (l.tx, l.y_prog - 9.0, l.tw, 18.0)
+}
+
+/// Per-widget entrance / exit animation: (slide offset in logical px, opacity), or None while hidden.
+fn widget_anim(m: &DashModel, idx: usize) -> Option<(f32, f32)> {
+    let closing = m.outro >= 0.0;
+    let p = if closing {
+        let delay = 5usize.saturating_sub(idx) as f32 * 0.03; // the last widget leaves first
+        1.0 - ((m.outro - delay) / 0.17).clamp(0.0, 1.0)
+    } else {
+        let delay = 0.10 + idx as f32 * 0.075;
+        ((m.intro - delay) / 0.45).clamp(0.0, 1.0)
+    };
+    if p <= 0.0 {
+        return None;
+    }
+    let e = if closing { ease_out(p) } else { ease_out_back(p) };
+    Some(((1.0 - e) * 22.0, ease_out(p)))
 }
 
 struct DashAssets<'a> {
@@ -2320,11 +2432,15 @@ fn draw_profile(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
     f.draw(cv, FontId::Mono, 13.0, cx, 247.0, greeting(m.now.h), acc, Al::C);
     let name: String = m.user.to_uppercase().chars().take(14).collect();
     f.draw(cv, FontId::MonoB, 19.0, cx, 272.0, &name, P_FG, Al::C);
-    let hw = f.width(cv.s, FontId::Mono, 13.0, &m.host);
-    let start = cx - (18.0 + hw) / 2.0;
-    f.draw(cv, FontId::Icons, 13.0, start, 296.0, "\u{E7F4}", P_FG, Al::L);
-    f.draw(cv, FontId::Mono, 13.0, start + 20.0, 296.0, &m.host, P_FG, Al::L);
-    f.draw(cv, FontId::Mono, 12.0, cx, 317.0, &m.uptime, P_FG, Al::C);
+    let mut up_y = 298.0;
+    if SHOW_HOSTNAME {
+        let hw = f.width(cv.s, FontId::Mono, 13.0, &m.host);
+        let start = cx - (18.0 + hw) / 2.0;
+        f.draw(cv, FontId::Icons, 13.0, start, 296.0, "\u{E7F4}", P_FG, Al::L);
+        f.draw(cv, FontId::Mono, 13.0, start + 20.0, 296.0, &m.host, P_FG, Al::L);
+        up_y = 317.0;
+    }
+    f.draw(cv, FontId::Mono, 12.0, cx, up_y, &m.uptime, P_FG, Al::C);
 
     // clock "03 : 15 PM"
     let hh = (m.now.h + 11) % 12 + 1;
@@ -2463,12 +2579,19 @@ fn draw_media_static(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, big: bool) {
     if st.duration > 0.0 {
         pos = pos.min(st.duration);
     }
+    let mut frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
+    if let Some(sf) = m.seek_frac {
+        frac = sf; // dragging: show the position we will jump to
+        pos = sf as f64 * st.duration;
+    }
     let ttxt = if st.duration > 0.0 { format!("{} / {}", fmt_time(pos), fmt_time(st.duration)) } else { "--:-- / --:--".to_string() };
     f.draw(cv, FontId::Mono, l.time_px, l.tx + l.tw, l.btn_y + l.btn / 2.0, &ttxt, D_DIM, Al::R);
     cv.rrect(l.tx, l.y_prog - 2.0, l.tw, 4.0, 2.0, P_TRACK);
-    let frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
     if frac > 0.0 {
         cv.rrect(l.tx, l.y_prog - 2.0, (l.tw * frac).max(4.0), 4.0, 2.0, m.accent);
+    }
+    if m.seek_frac.is_some() || m.prog_hover {
+        cv.circle(l.tx + l.tw * frac, l.y_prog, if big { 7.0 } else { 6.0 }, P_WHITE);
     }
 }
 
@@ -2585,15 +2708,46 @@ fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
 
     match m.tab {
         0 => {
-            draw_profile(cv, f, m, a);
-            draw_media_static(cv, f, m, false);
-            draw_calendar(cv, f, m);
-            draw_weather(cv, f, m);
-            gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc);
-            gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc);
+            if let Some((dy, al)) = widget_anim(m, 0) {
+                cv.set_anim(dy, al);
+                draw_profile(cv, f, m, a);
+            }
+            if let Some((dy, al)) = widget_anim(m, 1) {
+                cv.set_anim(dy, al);
+                draw_media_static(cv, f, m, false);
+            }
+            if let Some((dy, al)) = widget_anim(m, 2) {
+                cv.set_anim(dy, al);
+                draw_calendar(cv, f, m);
+            }
+            if let Some((dy, al)) = widget_anim(m, 3) {
+                cv.set_anim(dy, al);
+                draw_weather(cv, f, m);
+            }
+            if let Some((dy, al)) = widget_anim(m, 4) {
+                cv.set_anim(dy, al);
+                gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc);
+            }
+            if let Some((dy, al)) = widget_anim(m, 5) {
+                cv.set_anim(dy, al);
+                gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc);
+            }
+            cv.reset_anim();
         }
-        1 => draw_media_static(cv, f, m, true),
-        _ => draw_workspaces(cv, f, m, a),
+        1 => {
+            if let Some((dy, al)) = widget_anim(m, 1) {
+                cv.set_anim(dy, al);
+                draw_media_static(cv, f, m, true);
+            }
+            cv.reset_anim();
+        }
+        _ => {
+            if let Some((dy, al)) = widget_anim(m, 1) {
+                cv.set_anim(dy, al);
+                draw_workspaces(cv, f, m, a);
+            }
+            cv.reset_anim();
+        }
     }
     cv.rrect((PANEL_W - 64.0) / 2.0, PANEL_H - 1.0 - 22.0 + 9.0, 64.0, 4.0, 2.0, with_alpha(acc, 210));
 }
@@ -2601,8 +2755,12 @@ fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
 /// The visualizer ring of the visible media card (drawn on top of a clean background).
 fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
     if let Some((x, y, size)) = ring_rect(m.tab) {
-        let art = if m.tab == 0 { a.art_small } else { a.art_big };
-        draw_ring(cv, f, x, y, size, &m.display, art, m.accent);
+        if let Some((dy, al)) = widget_anim(m, 1) {
+            let art = if m.tab == 0 { a.art_small } else { a.art_big };
+            cv.set_anim(dy, al);
+            draw_ring(cv, f, x, y, size, &m.display, art, m.accent);
+            cv.reset_anim();
+        }
     }
 }
 
@@ -2666,6 +2824,7 @@ struct PopupSig {
     lit: i32,
     thumb: usize,
     hover: i32,
+    knob: bool,
 }
 
 struct PopupWin {
@@ -2682,6 +2841,9 @@ struct PopupWin {
     pos: (i32, i32),
     w: i32,
     h: i32,
+    seek_drag: bool,
+    seek_frac: f32,
+    prog_hover: bool,
 }
 
 struct QuitWin {
@@ -2756,6 +2918,13 @@ struct PanelWin {
     media_sig: (String, String, bool, usize),
     weather_sig: (u32, bool),
     tick_n: u32,
+    seek_drag: bool,
+    seek_frac: f32,
+    prog_hover: bool,
+    opened_at: Instant,
+    intro_done: bool,
+    close_y0: i32,
+    close_a0: f32,
 }
 
 struct PreviewWin {
@@ -3178,8 +3347,13 @@ impl App {
         if st.duration > 0.0 {
             pos = pos.min(st.duration);
         }
-        let (pos_txt, dur_txt) = if st.duration > 0.0 { (fmt_time(pos), fmt_time(st.duration)) } else { ("--:--".to_string(), "--:--".to_string()) };
-        let frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
+        let (mut pos_txt, dur_txt) = if st.duration > 0.0 { (fmt_time(pos), fmt_time(st.duration)) } else { ("--:--".to_string(), "--:--".to_string()) };
+        let mut frac = if st.duration > 0.0 { (pos / st.duration) as f32 } else { 0.0 };
+        let knob = self.popup.seek_drag || self.popup.prog_hover;
+        if self.popup.seek_drag && st.duration > 0.0 {
+            frac = self.popup.seek_frac; // while dragging, show the target position
+            pos_txt = fmt_time(frac as f64 * st.duration);
+        }
         let vu = self.pill.vu;
         let title = if st.title.is_empty() { "No media playing".to_string() } else { st.title.clone() };
         let sig = PopupSig {
@@ -3192,12 +3366,13 @@ impl App {
             lit: (vu.clamp(0.0, 1.0) * 8.0).round() as i32,
             thumb: key,
             hover: self.popup.hover,
+            knob,
         };
         if !force && self.popup.sig.as_ref() == Some(&sig) {
             return;
         }
         self.popup.sig = Some(sig);
-        let view = PopupView { title, artist: st.artist, playing: st.playing, pos_txt, dur_txt, frac, vu, hover: self.popup.hover, accent: self.accent };
+        let view = PopupView { title, artist: st.artist, playing: st.playing, pos_txt, dur_txt, frac, vu, hover: self.popup.hover, knob, accent: self.accent };
         draw_popup(&mut self.popup.cv, &mut self.fonts, &view, self.popup.thumb_pm.as_ref());
         self.popup.surf.upload(&self.popup.cv.pm);
         if self.popup.visible {
@@ -3232,6 +3407,7 @@ impl App {
             return;
         }
         self.popup.visible = false;
+        self.popup.seek_drag = false;
         self.popup.closed_at = now_s();
         clear_pop_rect(0);
         unsafe {
@@ -3240,22 +3416,37 @@ impl App {
         self.sync_hook();
     }
 
+    fn popup_seek_to(&mut self, lx: f32) {
+        let f = ((lx - 68.0) / 199.0).clamp(0.0, 1.0);
+        if (f - self.popup.seek_frac).abs() > 0.0005 {
+            self.popup.seek_frac = f;
+            self.popup_draw(false);
+        }
+    }
+
     fn popup_hover(&mut self, lx: f32, ly: f32) {
+        if self.popup.seek_drag {
+            self.popup_seek_to(lx);
+            return;
+        }
         let mut hv = 0;
         for (i, r) in popup_btn_rects().iter().enumerate() {
             if in_rect(*r, lx, ly) {
                 hv = i as i32 + 1;
             }
         }
-        if hv != self.popup.hover {
+        let ph = in_rect(popup_prog_rect(), lx, ly);
+        if hv != self.popup.hover || ph != self.popup.prog_hover {
             self.popup.hover = hv;
+            self.popup.prog_hover = ph;
             self.popup_draw(false);
         }
     }
 
     fn popup_leave(&mut self) {
-        if self.popup.hover != 0 {
+        if self.popup.hover != 0 || self.popup.prog_hover {
             self.popup.hover = 0;
+            self.popup.prog_hover = false;
             self.popup_draw(false);
         }
     }
@@ -3270,6 +3461,22 @@ impl App {
                 };
                 self.media.command(cmd);
             }
+        }
+        if in_rect(popup_prog_rect(), lx, ly) && self.media.state().duration > 0.0 {
+            self.popup.seek_drag = true; // drag the bar, release to jump
+            self.popup.seek_frac = ((lx - 68.0) / 199.0).clamp(0.0, 1.0);
+            self.popup_draw(false);
+        }
+    }
+
+    fn popup_up(&mut self) {
+        if self.popup.seek_drag {
+            self.popup.seek_drag = false;
+            let st = self.media.state();
+            if st.duration > 0.0 {
+                self.media.seek(st.start + self.popup.seek_frac as f64 * st.duration);
+            }
+            self.popup_draw(true);
         }
     }
 
@@ -3289,6 +3496,10 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 self.popup_click(x, y);
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                self.popup_up();
                 Some(0)
             }
             _ => None,
@@ -3530,6 +3741,7 @@ impl App {
         let s = self.s;
         if kind == MK_LUP {
             self.panel_up();
+            self.popup_up();
             return;
         }
         if kind == MK_RUP {
@@ -3614,6 +3826,10 @@ impl App {
             win_hover: self.panel.win_hover,
             scroll: self.panel.scroll,
             btn_hover: self.panel.btn_hover,
+            seek_frac: if self.panel.seek_drag { Some(self.panel.seek_frac) } else { None },
+            prog_hover: self.panel.prog_hover,
+            intro: if self.panel.intro_done { 99.0 } else { self.panel.opened_at.elapsed().as_secs_f32() },
+            outro: if self.panel.state == PState::Closing { self.panel.t0.elapsed().as_secs_f32() } else { -1.0 },
         }
     }
 
@@ -3687,6 +3903,10 @@ impl App {
         self.panel.live = false;
         self.panel_sync_art();
         weather_refresh(&self.weather);
+        self.panel.opened_at = Instant::now();
+        self.panel.intro_done = false;
+        self.panel.seek_drag = false;
+        self.panel.prog_hover = false;
         self.render_panel_full();
         let wa = work_area();
         let (pw, ph) = (self.panel.surf.w, self.panel.surf.h);
@@ -3695,7 +3915,7 @@ impl App {
         self.panel.final_pos = (fx, fy);
         self.panel.state = PState::Opening;
         self.panel.t0 = Instant::now();
-        self.panel.cur = (fx, fy + (32.0 * self.s) as i32, 0);
+        self.panel.cur = (fx, fy + (40.0 * self.s) as i32, 0);
         self.panel_present();
         self.panel.visible = true;
         unsafe {
@@ -3718,6 +3938,8 @@ impl App {
         if !self.panel.visible || self.panel.state == PState::Closing {
             return;
         }
+        self.panel.close_y0 = self.panel.cur.1;
+        self.panel.close_a0 = self.panel.cur.2 as f32 / 255.0;
         self.panel.state = PState::Closing;
         self.panel.t0 = Instant::now();
         self.hide_preview();
@@ -3742,6 +3964,8 @@ impl App {
         self.panel.tracking = false;
         self.panel.win_hover = None;
         self.panel.pending = None;
+        self.panel.seek_drag = false;
+        self.panel.prog_hover = false;
         self.panel.snapshot = None;
         self.panel.closed_at = now_s();
         clear_pop_rect(2);
@@ -3750,25 +3974,40 @@ impl App {
     }
 
     fn anim_step(&mut self) {
-        let el = self.panel.t0.elapsed().as_secs_f32() * 1000.0;
+        let el = self.panel.t0.elapsed().as_secs_f32();
         let (fx, fy) = self.panel.final_pos;
         match self.panel.state {
-            PState::Opening => {
-                let p = (el / 260.0).min(1.0);
-                let e = ease_out(p);
-                self.panel.cur = (fx, fy + ((32.0 * self.s) * (1.0 - e)) as i32, (255.0 * e) as u8);
+            PState::Opening | PState::Open => {
+                if self.panel.state == PState::Opening {
+                    // springy slide-up with a small overshoot, fading in over the first part
+                    let p = (el / 0.45).min(1.0);
+                    let e = ease_out_back(p);
+                    let a = ease_out((p / 0.5).min(1.0));
+                    self.panel.cur = (fx, fy + ((40.0 * self.s) * (1.0 - e)) as i32, (255.0 * a) as u8);
+                    if p >= 1.0 {
+                        self.panel.state = PState::Open;
+                    }
+                }
+                if !self.panel.intro_done {
+                    // widgets are still sliding in: redraw the panel each frame
+                    if self.panel.opened_at.elapsed().as_secs_f32() >= INTRO_TOTAL {
+                        self.panel.intro_done = true;
+                    }
+                    self.render_panel_full();
+                }
                 self.panel_present();
-                if p >= 1.0 {
-                    self.panel.state = PState::Open;
+                if self.panel.state == PState::Open && self.panel.intro_done {
                     unsafe {
                         KillTimer(self.panel.hwnd, ID_ANIM);
                     }
                 }
             }
             PState::Closing => {
-                let p = (el / 180.0).min(1.0);
+                // widgets leave one after another while the panel sinks and fades
+                let p = (el / CLOSE_T).min(1.0);
                 let e = ease_in(p);
-                self.panel.cur = (fx, fy + ((24.0 * self.s) * e) as i32, (255.0 * (1.0 - e)) as u8);
+                self.panel.cur = (fx, self.panel.close_y0 + ((28.0 * self.s) * e) as i32, (255.0 * self.panel.close_a0 * (1.0 - e)) as u8);
+                self.render_panel_full();
                 self.panel_present();
                 if p >= 1.0 {
                     self.finish_hide_panel();
@@ -3880,7 +4119,7 @@ impl App {
                 self.panel.display = [0.0; NUM_BARS];
             }
             let tab = self.panel.tab;
-            if let Some((x, y, size)) = ring_rect(tab) {
+            if let Some((x, y, size)) = ring_rect(tab).filter(|_| self.panel.state == PState::Open && self.panel.intro_done) {
                 let s = self.s;
                 let (x0, y0) = (((x * s) as i32) - 2, ((y * s) as i32) - 2);
                 let (x1, y1) = ((((x + size) * s) as i32) + 2, (((y + size) * s) as i32) + 2);
@@ -3936,8 +4175,14 @@ impl App {
             self.panel.scroll = 0.0;
             let _ = self.refresh_windows();
         }
+        // the new page's widgets slide in again
+        self.panel.opened_at = Instant::now();
+        self.panel.intro_done = false;
         self.render_panel_full();
         self.panel_present();
+        unsafe {
+            SetTimer(self.panel.hwnd, ID_ANIM, 16, None);
+        }
     }
 
     fn preview_hover_changed(&mut self, hi: Option<usize>) {
@@ -3968,6 +4213,16 @@ impl App {
             let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 3.0)) as i32).clamp(0, 2) as usize;
             self.set_tab(tab);
         } else if self.panel.tab <= 1 {
+            let pr = dash_prog_rect(self.panel.tab == 1);
+            if in_rect(pr, x, y) {
+                if self.media.state().duration > 0.0 {
+                    self.panel.seek_drag = true; // drag the bar, release to jump
+                    self.panel.seek_frac = ((x - pr.0) / pr.2).clamp(0.0, 1.0);
+                    self.render_panel_full();
+                    self.panel_present();
+                }
+                return;
+            }
             let l = media_layout(self.panel.tab == 1);
             for (i, r) in media_btn_rects(&l).iter().enumerate() {
                 if in_rect(*r, x, y) {
@@ -3995,6 +4250,16 @@ impl App {
     }
 
     fn panel_move(&mut self, x: f32, y: f32) {
+        if self.panel.seek_drag {
+            let pr = dash_prog_rect(self.panel.tab == 1);
+            let f = ((x - pr.0) / pr.2).clamp(0.0, 1.0);
+            if (f - self.panel.seek_frac).abs() > 0.0005 {
+                self.panel.seek_frac = f;
+                self.render_panel_full();
+                self.panel_present();
+            }
+            return;
+        }
         if let Some(y0) = self.panel.drag_y0 {
             if y - y0 > 24.0 {
                 self.panel.drag_y0 = None;
@@ -4011,8 +4276,10 @@ impl App {
                         hv = i as i32 + 1;
                     }
                 }
-                if hv != self.panel.btn_hover {
+                let ph = in_rect(dash_prog_rect(self.panel.tab == 1), x, y);
+                if hv != self.panel.btn_hover || ph != self.panel.prog_hover {
                     self.panel.btn_hover = hv;
+                    self.panel.prog_hover = ph;
                     self.render_panel_full();
                     self.panel_present();
                 }
@@ -4030,6 +4297,18 @@ impl App {
     }
 
     fn panel_up(&mut self) {
+        if self.panel.seek_drag {
+            self.panel.seek_drag = false;
+            let st = self.media.state();
+            if st.duration > 0.0 {
+                self.media.seek(st.start + self.panel.seek_frac as f64 * st.duration);
+            }
+            if self.panel.visible {
+                self.render_panel_full();
+                self.panel_present();
+            }
+            return;
+        }
         if self.panel.drag_y0.take().is_some() {
             self.close_panel(); // released without dragging = plain click on the handle
         }
@@ -4054,9 +4333,10 @@ impl App {
             self.close_panel(); // handle dragged out of the panel
             return;
         }
-        let had = self.panel.win_hover.is_some() || self.panel.btn_hover != 0;
+        let had = self.panel.win_hover.is_some() || self.panel.btn_hover != 0 || self.panel.prog_hover;
         self.panel.win_hover = None;
         self.panel.btn_hover = 0;
+        self.panel.prog_hover = false;
         if self.panel.tab == 2 {
             self.preview_hover_changed(None);
         }
@@ -4431,6 +4711,9 @@ fn build_app() -> Result<App, String> {
                 pos: (0, 0),
                 w: pop_w,
                 h: pop_h,
+                seek_drag: false,
+                seek_frac: 0.0,
+                prog_hover: false,
             },
             quit: QuitWin {
                 hwnd: h_quit,
@@ -4495,6 +4778,13 @@ fn build_app() -> Result<App, String> {
                 media_sig: (String::new(), String::new(), false, 0),
                 weather_sig: (0, false),
                 tick_n: 0,
+                seek_drag: false,
+                seek_frac: 0.0,
+                prog_hover: false,
+                opened_at: Instant::now(),
+                intro_done: true,
+                close_y0: 0,
+                close_a0: 1.0,
             },
             preview: PreviewWin {
                 hwnd: h_prev,
