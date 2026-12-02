@@ -1,5 +1,5 @@
 // ============================================================================
-// Taskbar Media + Audio Visualizer 
+// Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py
 //   * taskbar pill (idle circle <-> media text + visualizer bars), anchored next to the tray
 //   * click the pill -> compact popup player; right-click -> quit popup
 //   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
@@ -1528,29 +1528,34 @@ fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportCon
     decode_thumb(&buf, 256).map(Arc::new)
 }
 
+/// Artwork already read for recent tracks, so switching between sessions (several playing tabs)
+/// never re-decodes an image and the same `Arc` is handed out each time.
+struct ThumbCache {
+    map: HashMap<(String, String, String), (Option<Arc<Thumb>>, u32)>, // (artwork, read attempts)
+}
+
 fn poll_session(
     s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
-    key: &mut Option<(String, String)>,
-    thumb: &mut Option<Arc<Thumb>>,
-    attempts: &mut u32,
+    cache: &mut ThumbCache,
 ) -> windows::core::Result<MediaState> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
     let props = s.TryGetMediaPropertiesAsync()?.get()?;
     let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
 
-    // only (re)read the thumbnail when the track changes; retry a few times because apps
+    // only read the thumbnail once per track (per source); retry a few times because apps
     // often publish artwork slightly after the title
-    let k = (title.clone(), artist.clone());
-    if key.as_ref() != Some(&k) {
-        *key = Some(k);
-        *thumb = None;
-        *attempts = 0;
+    let source = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let k = (source.clone(), title.clone(), artist.clone());
+    if cache.map.len() > 12 && !cache.map.contains_key(&k) {
+        cache.map.clear();
     }
-    if thumb.is_none() && *attempts < 6 {
-        *attempts += 1;
-        *thumb = read_thumbnail(&props);
+    let entry = cache.map.entry(k).or_insert((None, 0));
+    if entry.0.is_none() && entry.1 < 6 {
+        entry.1 += 1;
+        entry.0 = read_thumbnail(&props);
     }
+    let thumb = entry.0.clone();
 
     let info = s.GetPlaybackInfo()?;
     let playing = info.PlaybackStatus()? == Status::Playing;
@@ -1579,8 +1584,7 @@ fn poll_session(
             position = position.min(duration);
         }
     }
-    let source = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-    Ok(MediaState { has_session: true, title, artist, playing, thumb: thumb.clone(), position, duration, pos_at: Instant::now(), rate, source, start: start_out })
+    Ok(MediaState { has_session: true, title, artist, playing, thumb, position, duration, pos_at: Instant::now(), rate, source, start: start_out })
 }
 
 fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager, cmd: MediaCmd) {
@@ -1609,21 +1613,17 @@ fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, sto
             return;
         }
     };
-    let mut key: Option<(String, String)> = None;
-    let mut thumb: Option<Arc<Thumb>> = None;
-    let mut attempts = 0u32;
+    let mut cache = ThumbCache { map: HashMap::new() };
     while !stop.load(Ordering::Relaxed) {
         let mut delay = MEDIA_POLL_IDLE;
         match mgr.GetCurrentSession() {
             Err(_) => {
-                key = None;
-                thumb = None;
-                attempts = 0;
+                cache.map.clear();
                 if let Ok(mut g) = state.lock() {
                     *g = MediaState::empty();
                 }
             }
-            Ok(s) => match poll_session(&s, &mut key, &mut thumb, &mut attempts) {
+            Ok(s) => match poll_session(&s, &mut cache) {
                 Ok(ms) => {
                     if let Ok(mut g) = state.lock() {
                         *g = ms;
