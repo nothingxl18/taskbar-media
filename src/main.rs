@@ -7,6 +7,8 @@
 //   * Ctrl+Alt+D toggles the dashboard too (handy if the line is ever hidden)
 //   * everything is drawn on the CPU (tiny-skia + fontdue): no GPU required
 //
+// Build with `cargo build --release`; debug builds of the CPU renderer are many times slower.
+//
 // A log file (taskbar_media.log) is written next to the exe (or in %TEMP%).
 // ============================================================================
 #![windows_subsystem = "windows"]
@@ -79,6 +81,10 @@ const MEDIA_POLL_ACTIVE: f64 = 1.0;
 const MEDIA_POLL_IDLE: f64 = 2.0;
 const DEVICE_CHECK_SECONDS: f64 = 4.0;
 const BLOCK: usize = 2048;
+const SILENCE: f32 = 1e-6; // blocks quieter than this skip the FFT entirely
+
+/// Logo shown whenever the current track has no artwork (the file sits next to main.rs).
+const LOGO_PNG: &[u8] = include_bytes!("logo.png");
 
 // dashboard
 const DASH_ENABLED: bool = true;
@@ -497,12 +503,16 @@ impl Fonts {
         if self.width(scale, id, size, s) <= max_w {
             return s.to_string();
         }
+        // one pass: keep a running width instead of re-measuring the whole string per character
+        let px = size * scale;
+        let font = self.font(id);
+        let ellipsis = font.metrics('\u{2026}', px).advance_width;
+        let limit = max_w * scale;
+        let mut used = 0.0f32;
         let mut out = String::new();
         for ch in s.chars() {
-            let mut t = out.clone();
-            t.push(ch);
-            t.push('\u{2026}');
-            if self.width(scale, id, size, &t) > max_w {
+            used += font.metrics(ch, px).advance_width;
+            if used + ellipsis > limit {
                 break;
             }
             out.push(ch);
@@ -517,7 +527,11 @@ impl Fonts {
             return;
         }
         let px = size * cv.s;
-        let w = self.width(1.0, id, px, s);
+        // left-aligned text needs no measuring pass; otherwise use the cached glyph advances
+        let w: f32 = match al {
+            Al::L => 0.0,
+            _ => s.chars().map(|c| self.glyph(id, c, px).adv).sum(),
+        };
         let xs = (x + cv.ox) * cv.s;
         let mut pen = match al {
             Al::L => xs,
@@ -527,46 +541,37 @@ impl Fonts {
         let (asc, desc) = self.font(id).horizontal_line_metrics(px).map(|m| (m.ascent, m.descent)).unwrap_or((px * 0.8, -px * 0.2));
         let baseline = (yc + cv.oy) * cv.s + (asc + desc) / 2.0;
         let (pw, ph) = (cv.pm.width() as i32, cv.pm.height() as i32);
-        let clip = cv.clip;
-        let a_c = col[3] as f32 / 255.0 * cv.alpha;
+        // visible area = pixmap intersected with the clip rectangle (computed once, not per pixel)
+        let (cx0, cy0, cx1, cy1) = match cv.clip {
+            Some(c) => (c.0.max(0), c.1.max(0), c.2.min(pw), c.3.min(ph)),
+            None => (0, 0, pw, ph),
+        };
+        let a8 = (col[3] as f32 * cv.alpha).round() as u32;
+        if a8 == 0 {
+            return;
+        }
         let data = cv.pm.data_mut();
         for ch in s.chars() {
             let g = self.glyph(id, ch, px);
             let gx = (pen + g.xmin as f32).round() as i32;
             let gy = (baseline - g.ymin as f32 - g.h as f32).round() as i32;
-            for row in 0..g.h {
-                let py = gy + row as i32;
-                if py < 0 || py >= ph {
-                    continue;
-                }
-                if let Some(c) = clip {
-                    if py < c.1 || py >= c.3 {
-                        continue;
+            pen += g.adv;
+            let (col0, col1) = ((cx0 - gx).max(0), (cx1 - gx).min(g.w as i32));
+            let (row0, row1) = ((cy0 - gy).max(0), (cy1 - gy).min(g.h as i32));
+            if col0 >= col1 || row0 >= row1 {
+                continue;
+            }
+            for row in row0..row1 {
+                let line = row as usize * g.w;
+                let cov = &g.bmp[line + col0 as usize..line + col1 as usize];
+                let start = (((gy + row) * pw + gx + col0) * 4) as usize;
+                let dst = &mut data[start..start + cov.len() * 4];
+                for (d, &c) in dst.chunks_exact_mut(4).zip(cov) {
+                    if c != 0 {
+                        blend_px(d, col, div255(c as u32 * a8));
                     }
-                }
-                for colx in 0..g.w {
-                    let pxl = gx + colx as i32;
-                    if pxl < 0 || pxl >= pw {
-                        continue;
-                    }
-                    if let Some(c) = clip {
-                        if pxl < c.0 || pxl >= c.2 {
-                            continue;
-                        }
-                    }
-                    let cov = g.bmp[row * g.w + colx] as f32 / 255.0 * a_c;
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let i = ((py * pw + pxl) * 4) as usize;
-                    let inv = 1.0 - cov;
-                    data[i] = (col[0] as f32 * cov + data[i] as f32 * inv) as u8;
-                    data[i + 1] = (col[1] as f32 * cov + data[i + 1] as f32 * inv) as u8;
-                    data[i + 2] = (col[2] as f32 * cov + data[i + 2] as f32 * inv) as u8;
-                    data[i + 3] = (255.0 * cov + data[i + 3] as f32 * inv) as u8;
                 }
             }
-            pen += g.adv;
         }
     }
 }
@@ -582,6 +587,58 @@ struct Canvas {
     ox: f32,                            // logical offset applied to everything drawn (widget animation)
     oy: f32,
     alpha: f32,                         // opacity applied to everything drawn (widget animation)
+}
+
+/// Exact rounded x / 255 for x in 0..=255*255, without a division.
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Source-over of colour `col` at coverage `a` (0..=255) onto one premultiplied RGBA pixel.
+#[inline(always)]
+fn blend_px(d: &mut [u8], col: Rgba, a: u32) {
+    let inv = 255 - a;
+    d[0] = div255(col[0] as u32 * a + d[0] as u32 * inv) as u8;
+    d[1] = div255(col[1] as u32 * a + d[1] as u32 * inv) as u8;
+    d[2] = div255(col[2] as u32 * a + d[2] as u32 * inv) as u8;
+    d[3] = div255(255 * a + d[3] as u32 * inv) as u8;
+}
+
+/// Source-over of a premultiplied pixmap at an integer position (much cheaper than `draw_pixmap`).
+fn composite(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
+    let o = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if o == 0 {
+        return;
+    }
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (x0, x1) = ((-x).max(0), (dw - x).min(sw));
+    let (y0, y1) = ((-y).max(0), (dh - y).min(sh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let n = ((x1 - x0) * 4) as usize;
+    let sd = src.data();
+    let dd = dst.data_mut();
+    for row in y0..y1 {
+        let a = ((row * sw + x0) * 4) as usize;
+        let b = (((row + y) * dw + x0 + x) * 4) as usize;
+        for (d, s) in dd[b..b + n].chunks_exact_mut(4).zip(sd[a..a + n].chunks_exact(4)) {
+            if s[3] == 0 {
+                continue;
+            }
+            if o == 255 && s[3] == 255 {
+                d.copy_from_slice(s);
+                continue;
+            }
+            let inv = 255 - div255(s[3] as u32 * o);
+            for k in 0..4 {
+                d[k] = (div255(s[k] as u32 * o) + div255(d[k] as u32 * inv)).min(255) as u8;
+            }
+        }
+    }
 }
 
 fn paint(c: Rgba) -> Paint<'static> {
@@ -743,8 +800,75 @@ impl Canvas {
     /// Draw a pre-rendered pixmap with its top-left at logical (x, y).
     fn blit(&mut self, src: &Pixmap, x: f32, y: f32) {
         let (px, py) = (((x + self.ox) * self.s).round() as i32, ((y + self.oy) * self.s).round() as i32);
+        if self.mask.is_none() {
+            composite(&mut self.pm, src, px, py, self.alpha);
+            return;
+        }
         let paint = PixmapPaint { opacity: self.alpha, ..PixmapPaint::default() };
         self.pm.draw_pixmap(px, py, src.as_ref(), &paint, Transform::identity(), self.mask.as_ref());
+    }
+
+    /// Anti-aliased line with round caps, rasterised directly (no path or stroker allocations).
+    /// Used for the animated ring; ignores the clip mask.
+    fn capsule(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        let s = self.s;
+        let (ax, ay) = ((x0 + self.ox) * s, (y0 + self.oy) * s);
+        let (bx, by) = ((x1 + self.ox) * s, (y1 + self.oy) * s);
+        let hw = width * s / 2.0;
+        let a8 = c[3] as f32 * self.alpha;
+        let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
+        let left = ((ax.min(bx) - hw - 1.0).floor() as i32).max(0);
+        let right = ((ax.max(bx) + hw + 1.0).ceil() as i32).min(pw);
+        let top = ((ay.min(by) - hw - 1.0).floor() as i32).max(0);
+        let bottom = ((ay.max(by) + hw + 1.0).ceil() as i32).min(ph);
+        let (dx, dy) = (bx - ax, by - ay);
+        let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-6);
+        let outer2 = (hw + 0.5) * (hw + 0.5);
+        let data = self.pm.data_mut();
+        for py in top..bottom {
+            let qy = py as f32 + 0.5 - ay;
+            for px in left..right {
+                let qx = px as f32 + 0.5 - ax;
+                let t = ((qx * dx + qy * dy) * inv_len2).clamp(0.0, 1.0);
+                let (ex, ey) = (qx - dx * t, qy - dy * t);
+                let d2 = ex * ex + ey * ey;
+                if d2 >= outer2 {
+                    continue;
+                }
+                let cov = (hw + 0.5 - d2.sqrt()).min(1.0);
+                let i = ((py * pw + px) * 4) as usize;
+                blend_px(&mut data[i..i + 4], c, (cov * a8 + 0.5) as u32);
+            }
+        }
+    }
+
+    /// Small anti-aliased rounded rectangle, rasterised directly. Used for the visualizer bars.
+    fn bar(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        let s = self.s;
+        let (x, y) = ((x + self.ox) * s, (y + self.oy) * s);
+        let (hw, hh) = (w * s / 2.0, h * s / 2.0);
+        let r = (r * s).min(hw).min(hh).max(0.0);
+        let (cx, cy) = (x + hw, y + hh);
+        let a8 = c[3] as f32 * self.alpha;
+        let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
+        let left = (x.floor() as i32).max(0);
+        let right = ((x + 2.0 * hw).ceil() as i32).min(pw);
+        let top = (y.floor() as i32).max(0);
+        let bottom = ((y + 2.0 * hh).ceil() as i32).min(ph);
+        let data = self.pm.data_mut();
+        for py in top..bottom {
+            let qy = (py as f32 + 0.5 - cy).abs() - (hh - r);
+            for px in left..right {
+                let qx = (px as f32 + 0.5 - cx).abs() - (hw - r);
+                let outside = if qx > 0.0 && qy > 0.0 { (qx * qx + qy * qy).sqrt() } else { qx.max(qy).max(0.0) };
+                let d = outside + qx.max(qy).min(0.0) - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let i = ((py * pw + px) * 4) as usize;
+                    blend_px(&mut data[i..i + 4], c, (cov * a8 + 0.5) as u32);
+                }
+            }
+        }
     }
 }
 
@@ -819,31 +943,33 @@ impl Surface {
         }
     }
 
-    /// RGBA (premultiplied) -> BGRA (premultiplied); only rows y0..y1.
-    fn upload_rows(&mut self, pm: &Pixmap, y0: i32, y1: i32) {
+    /// RGBA (premultiplied) -> BGRA (premultiplied); only the rectangle x0..x1, y0..y1.
+    fn upload_rect(&mut self, pm: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i32) {
         if self.bits.is_null() || pm.width() as i32 != self.w || pm.height() as i32 != self.h {
             return;
         }
-        let (y0, y1) = (y0.max(0), y1.min(self.h));
-        if y1 <= y0 {
+        let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(self.w), y1.min(self.h));
+        if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let stride = (self.w * 4) as usize;
-        let n = stride * (y1 - y0) as usize;
-        let off = stride * y0 as usize;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits.add(off), n) };
-        let src = &pm.data()[off..off + n];
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+        let len = (self.w * self.h * 4) as usize;
+        let all = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
+        let n = ((x1 - x0) * 4) as usize;
+        let src = pm.data();
+        for y in y0..y1 {
+            let off = ((y * self.w + x0) * 4) as usize;
+            for (d, s) in all[off..off + n].chunks_exact_mut(4).zip(src[off..off + n].chunks_exact(4)) {
+                // swap R and B one whole pixel at a time (vectorises well)
+                let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                let o = (v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF);
+                d.copy_from_slice(&o.to_le_bytes());
+            }
         }
     }
 
     fn upload(&mut self, pm: &Pixmap) {
-        let h = self.h;
-        self.upload_rows(pm, 0, h);
+        let (w, h) = (self.w, self.h);
+        self.upload_rect(pm, 0, 0, w, h);
     }
 
     /// Show the top-left (w x h) region of the surface at screen position (x, y).
@@ -856,6 +982,34 @@ impl Surface {
             if UpdateLayeredWindow(hwnd, null_mut(), &pt, &sz, self.dc, &src, 0, &bf, ULW_ALPHA) == 0 {
                 log(&format!("UpdateLayeredWindow failed, err={}", GetLastError()));
             }
+        }
+    }
+
+    /// Like `present`, but tells the compositor that only `dirty` (surface pixels) changed.
+    fn present_dirty(&self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32, alpha: u8, dirty: (i32, i32, i32, i32)) {
+        let (cw, ch) = (w.min(self.w).max(1), h.min(self.h).max(1));
+        let rc = RECT { left: dirty.0.max(0), top: dirty.1.max(0), right: dirty.2.min(cw), bottom: dirty.3.min(ch) };
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let ok = unsafe {
+            let pt = POINT { x, y };
+            let sz = SIZE { cx: cw, cy: ch };
+            let src = POINT { x: 0, y: 0 };
+            let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let mut info: UPDATELAYEREDWINDOWINFO = mem::zeroed();
+            info.cbSize = mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32;
+            info.pptDst = &pt;
+            info.psize = &sz;
+            info.hdcSrc = self.dc;
+            info.pptSrc = &src;
+            info.pblend = &bf;
+            info.dwFlags = ULW_ALPHA;
+            info.prcDirty = &rc;
+            UpdateLayeredWindowIndirect(hwnd, &info) != 0
+        };
+        if !ok {
+            self.present(hwnd, x, y, w, h, alpha);
         }
     }
 }
@@ -1139,14 +1293,39 @@ fn decode_thumb(bytes: &[u8], target: u32) -> Option<Thumb> {
     }
     let side = w.min(h);
     let (x0, y0) = ((w - side) / 2, (h - side) / 2);
-    let mut sq = image::RgbaImage::new(side, side);
-    for y in 0..side {
-        for x in 0..side {
-            sq.put_pixel(x, y, *img.get_pixel(x0 + x, y0 + y));
-        }
-    }
+    let sq = image::imageops::crop_imm(&img, x0, y0, side, side).to_image();
     let r = image::imageops::resize(&sq, target, target, image::imageops::FilterType::Triangle);
     Some(Thumb { w: target, h: target, rgba: r.into_raw() })
+}
+
+/// The built-in logo, resampled straight to `d` physical px so it stays crisp.
+fn logo_pixmap(d: u32) -> Option<Pixmap> {
+    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+    let r = image::imageops::resize(&img, d, d, image::imageops::FilterType::Lanczos3);
+    thumb_to_pixmap(&Thumb { w: d, h: d, rgba: r.into_raw() })
+}
+
+/// Logo pixmaps for every place album art appears, prepared once at startup.
+struct Logo {
+    popup: Option<Pixmap>,
+    small: Option<Pixmap>,
+    big: Option<Pixmap>,
+}
+
+impl Logo {
+    fn load(s: f32) -> Logo {
+        let px = |logical: f32| (logical * s).round() as u32;
+        let (p, a, b) = (px(76.0), px(ring_art_diameter(132.0)), px(ring_art_diameter(300.0)));
+        let logo = Logo {
+            popup: logo_pixmap(p).and_then(|pm| mask_art(&pm, p, Some(8.0 * s))),
+            small: logo_pixmap(a).and_then(|pm| mask_art(&pm, a, None)),
+            big: logo_pixmap(b).and_then(|pm| mask_art(&pm, b, None)),
+        };
+        if logo.popup.is_none() {
+            log("could not decode the built-in logo (is the image crate's png feature enabled?)");
+        }
+        logo
+    }
 }
 
 fn thumb_to_pixmap(t: &Thumb) -> Option<Pixmap> {
@@ -1408,7 +1587,7 @@ fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, sto
             if left.is_zero() {
                 break;
             }
-            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            match rx.recv_timeout(left.min(Duration::from_millis(500))) {
                 Ok(cmd) => {
                     run_media_cmd(&mgr, cmd);
                     std::thread::sleep(Duration::from_millis(250));
@@ -1550,7 +1729,19 @@ impl AudioProc {
         }
     }
 
+    fn publish(&self, target: [f32; NUM_BARS], vu: f32) {
+        if let Ok(mut o) = self.out.lock() {
+            o.target = target;
+            o.vu = vu;
+            o.last_data = Some(Instant::now());
+        }
+    }
+
     fn process(&mut self) {
+        if self.buf[..BLOCK].iter().all(|v| v.abs() < SILENCE) {
+            self.publish([0.0; NUM_BARS], 0.0);
+            return;
+        }
         for i in 0..BLOCK {
             self.scratch[i] = rustfft::num_complex::Complex::new(self.buf[i] * self.window[i], 0.0);
         }
@@ -1591,11 +1782,7 @@ impl AudioProc {
             }
             vu = target.iter().sum::<f32>() / NUM_BARS as f32;
         }
-        if let Ok(mut o) = self.out.lock() {
-            o.target = target;
-            o.vu = vu;
-            o.last_data = Some(Instant::now());
-        }
+        self.publish(target, vu);
     }
 }
 
@@ -1625,7 +1812,7 @@ fn run_capture(out: &Arc<Mutex<AudioOut>>, stop: &Arc<AtomicBool>) -> Result<(),
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(250));
         }
         let current = host.default_output_device().and_then(|d| d.name().ok()).unwrap_or_else(|| out_name.clone());
         if current != out_name {
@@ -1972,17 +2159,68 @@ impl Canvas {
 }
 
 // ---- taskbar pill ------------------------------------------------------------------
-struct PillView {
+struct PillView<'a> {
     w: f32,
     h: f32,
     expanded: bool,
-    text: String,
+    text: &'a str,
     show_vis: bool,
-    display: [f32; NUM_BARS],
-    accent: Rgba,
 }
 
-fn draw_pill(cv: &mut Canvas, f: &mut Fonts, v: &PillView) {
+/// What the cached pill background was rendered from.
+#[derive(Clone, PartialEq)]
+struct PillKey {
+    w: u32,
+    h: u32,
+    expanded: bool,
+    show_vis: bool,
+    text: String,
+}
+
+/// Horizontal position of the visualizer capsule: (x, width).
+fn pill_vis_rect(w: f32, show_vis: bool) -> (f32, f32) {
+    let bars_w = NUM_BARS as f32 * BAR_WIDTH + (NUM_BARS as f32 - 1.0) * BAR_GAP;
+    let vis_w = if show_vis { PAD * 2.0 + bars_w } else { 0.0 };
+    (w - vis_w, vis_w)
+}
+
+/// Height of each bar in quarter physical pixels: two frames with equal values look the same.
+fn pill_bar_steps(display: &[f32; NUM_BARS], h: f32, s: f32) -> [u16; NUM_BARS] {
+    let max_h = BAR_HEIGHT.min(h - 8.0);
+    let mut out = [0u16; NUM_BARS];
+    for (o, &v) in out.iter_mut().zip(display.iter()) {
+        *o = ((v.clamp(0.0, 1.0) * max_h).max(1.5) * s * 4.0).round() as u16;
+    }
+    out
+}
+
+/// Physical-pixel rectangle that contains every bar.
+fn pill_bar_area(w: f32, h: f32, s: f32) -> (i32, i32, i32, i32) {
+    let (vx, vis_w) = pill_vis_rect(w, true);
+    let max_h = BAR_HEIGHT.min(h - 8.0);
+    let base = (h + max_h) / 2.0;
+    (
+        (((vx + PAD) * s).floor() as i32 - 1).max(0),
+        (((base - max_h.max(1.5)) * s).floor() as i32 - 1).max(0),
+        ((vx + vis_w - PAD) * s).ceil() as i32 + 1,
+        (base * s).ceil() as i32 + 1,
+    )
+}
+
+fn draw_pill_bars(cv: &mut Canvas, w: f32, h: f32, steps: &[u16; NUM_BARS], accent: Rgba) {
+    let (vx, _) = pill_vis_rect(w, true);
+    let max_h = BAR_HEIGHT.min(h - 8.0);
+    let base = (h + max_h) / 2.0;
+    let start = vx + PAD;
+    for (i, &q) in steps.iter().enumerate() {
+        let bh = q as f32 / (4.0 * cv.s);
+        let x = start + i as f32 * (BAR_WIDTH + BAR_GAP);
+        cv.bar(x, base - bh, BAR_WIDTH, bh, 1.0, accent);
+    }
+}
+
+/// Everything in the pill except the moving bars.
+fn draw_pill_base(cv: &mut Canvas, f: &mut Fonts, v: &PillView) {
     cv.clear();
     let (w, h) = (v.w, v.h);
     if !v.expanded && w <= 26.0 {
@@ -1990,29 +2228,18 @@ fn draw_pill(cv: &mut Canvas, f: &mut Fonts, v: &PillView) {
         cv.circle_stroke(w / 2.0, h / 2.0, 5.0, 2.0, P_FG);
         return;
     }
-    let bars_w = NUM_BARS as f32 * BAR_WIDTH + (NUM_BARS as f32 - 1.0) * BAR_GAP;
-    let vis_w = if v.show_vis { PAD * 2.0 + bars_w } else { 0.0 };
+    let (vx, vis_w) = pill_vis_rect(w, v.show_vis);
     let gap = if !v.text.is_empty() && v.show_vis { 6.0 } else { 0.0 };
     let media_w = (w - vis_w - gap).max(0.0);
     let radius = (h / 2.0).min(16.0);
     if !v.text.is_empty() && media_w > 16.0 {
         cv.rrect(0.5, 0.5, media_w - 1.0, h - 1.0, radius, P_BG);
         cv.rrect_stroke(0.5, 0.5, media_w - 1.0, h - 1.0, radius, 1.0, P_BORDER);
-        f.draw(cv, FontId::Semi, 12.0, PAD, h / 2.0, &v.text, P_FG, Al::L);
+        f.draw(cv, FontId::Semi, 12.0, PAD, h / 2.0, v.text, P_FG, Al::L);
     }
     if v.show_vis {
-        let vx = w - vis_w;
         cv.rrect(vx + 0.5, 0.5, vis_w - 1.0, h - 1.0, radius, P_BG);
         cv.rrect_stroke(vx + 0.5, 0.5, vis_w - 1.0, h - 1.0, radius, 1.0, P_WHITE);
-        let max_h = BAR_HEIGHT.min(h - 8.0);
-        let base = (h + max_h) / 2.0;
-        let start = vx + PAD;
-        for i in 0..NUM_BARS {
-            let lvl = v.display[i].clamp(0.0, 1.0);
-            let bh = (lvl * max_h).max(1.5);
-            let x = start + i as f32 * (BAR_WIDTH + BAR_GAP);
-            cv.rrect(x, base - bh, BAR_WIDTH, bh, 1.0, v.accent);
-        }
     }
 }
 
@@ -2371,14 +2598,14 @@ fn dash_prog_rect(big: bool) -> (f32, f32, f32, f32) {
 }
 
 /// Per-widget entrance / exit animation: (slide offset in logical px, opacity), or None while hidden.
-fn widget_anim(m: &DashModel, idx: usize) -> Option<(f32, f32)> {
-    let closing = m.outro >= 0.0;
+fn widget_anim(intro: f32, outro: f32, idx: usize) -> Option<(f32, f32)> {
+    let closing = outro >= 0.0;
     let p = if closing {
         let delay = 5usize.saturating_sub(idx) as f32 * 0.03; // the last widget leaves first
-        1.0 - ((m.outro - delay) / 0.17).clamp(0.0, 1.0)
+        1.0 - ((outro - delay) / 0.17).clamp(0.0, 1.0)
     } else {
         let delay = 0.10 + idx as f32 * 0.075;
-        ((m.intro - delay) / 0.45).clamp(0.0, 1.0)
+        ((intro - delay) / 0.45).clamp(0.0, 1.0)
     };
     if p <= 0.0 {
         return None;
@@ -2633,7 +2860,8 @@ fn draw_ring(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, size: f32, levels: 
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / N as f32;
         let r1 = r_in + 1.5 + lv * max_len;
         let col = with_alpha(accent, (90.0 + 165.0 * lv) as u8);
-        cv.line(cx + a.cos() * r_in, cy + a.sin() * r_in, cx + a.cos() * r1, cy + a.sin() * r1, bw, col);
+        let (sin, cos) = a.sin_cos();
+        cv.capsule(cx + cos * r_in, cy + sin * r_in, cx + cos * r1, cy + sin * r1, bw, col);
     }
     match art {
         Some(p) => cv.blit(p, cx - art_r, cy - art_r),
@@ -2684,8 +2912,37 @@ fn draw_workspaces(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets
     cv.clear_clip();
 }
 
-/// Everything except the visualizer rings.
-fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+/// Widgets shown on a tab: (animation index, logical bounding box).
+fn widget_slots(tab: usize) -> &'static [(usize, (f32, f32, f32, f32))] {
+    match tab {
+        0 => &[
+            (0, (17.0, 67.0, 232.0, 396.0)),
+            (1, (261.0, 67.0, 482.0, 156.0)),
+            (2, (CAL_X, CAL_Y, CAL_W, CAL_H)),
+            (3, (523.0, 235.0, 220.0, 108.0)),
+            (4, (523.0, 353.0, 105.0, 110.0)),
+            (5, (638.0, 353.0, 105.0, 110.0)),
+        ],
+        _ => &[(1, (17.0, 67.0, 726.0, 396.0))],
+    }
+}
+
+fn draw_widget(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets, idx: usize) {
+    let acc = m.accent;
+    match (m.tab, idx) {
+        (0, 0) => draw_profile(cv, f, m, a),
+        (0, 1) => draw_media_static(cv, f, m, false),
+        (0, 2) => draw_calendar(cv, f, m),
+        (0, 3) => draw_weather(cv, f, m),
+        (0, 4) => gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc),
+        (0, 5) => gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc),
+        (1, _) => draw_media_static(cv, f, m, true),
+        _ => draw_workspaces(cv, f, m, a),
+    }
+}
+
+/// Background, border and tab strip (never animated).
+fn draw_panel_base(cv: &mut Canvas, f: &mut Fonts, m: &DashModel) {
     let acc = m.accent;
     cv.clear_clip();
     cv.clear();
@@ -2705,63 +2962,67 @@ fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
             cv.rrect(cx - 42.0, TABS_BOTTOM - 2.5, 84.0, 2.5, 1.2, acc);
         }
     }
+}
 
-    match m.tab {
-        0 => {
-            if let Some((dy, al)) = widget_anim(m, 0) {
-                cv.set_anim(dy, al);
-                draw_profile(cv, f, m, a);
-            }
-            if let Some((dy, al)) = widget_anim(m, 1) {
-                cv.set_anim(dy, al);
-                draw_media_static(cv, f, m, false);
-            }
-            if let Some((dy, al)) = widget_anim(m, 2) {
-                cv.set_anim(dy, al);
-                draw_calendar(cv, f, m);
-            }
-            if let Some((dy, al)) = widget_anim(m, 3) {
-                cv.set_anim(dy, al);
-                draw_weather(cv, f, m);
-            }
-            if let Some((dy, al)) = widget_anim(m, 4) {
-                cv.set_anim(dy, al);
-                gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc);
-            }
-            if let Some((dy, al)) = widget_anim(m, 5) {
-                cv.set_anim(dy, al);
-                gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc);
-            }
-            cv.reset_anim();
-        }
-        1 => {
-            if let Some((dy, al)) = widget_anim(m, 1) {
-                cv.set_anim(dy, al);
-                draw_media_static(cv, f, m, true);
-            }
-            cv.reset_anim();
-        }
-        _ => {
-            if let Some((dy, al)) = widget_anim(m, 1) {
-                cv.set_anim(dy, al);
-                draw_workspaces(cv, f, m, a);
-            }
-            cv.reset_anim();
+fn draw_panel_handle(cv: &mut Canvas, accent: Rgba) {
+    cv.rrect((PANEL_W - 64.0) / 2.0, PANEL_H - 1.0 - 22.0 + 9.0, 64.0, 4.0, 2.0, with_alpha(accent, 210));
+}
+
+/// Everything except the visualizer rings.
+fn draw_panel(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
+    draw_panel_base(cv, f, m);
+    for &(idx, _) in widget_slots(m.tab) {
+        if let Some((dy, al)) = widget_anim(m.intro, m.outro, idx) {
+            cv.set_anim(dy, al);
+            draw_widget(cv, f, m, a, idx);
         }
     }
-    cv.rrect((PANEL_W - 64.0) / 2.0, PANEL_H - 1.0 - 22.0 + 9.0, 64.0, 4.0, 2.0, with_alpha(acc, 210));
+    cv.reset_anim();
+    draw_panel_handle(cv, m.accent);
+}
+
+/// Pre-rendered dashboard pieces. While widgets slide in or out they are only moved and faded,
+/// so each frame costs a few pixel copies instead of a full redraw.
+struct PanelLayers {
+    base: Pixmap,
+    items: Vec<(usize, i32, i32, Pixmap)>, // (animation index, physical x, physical y, pixels)
+}
+
+fn build_panel_layers(s: f32, w: i32, h: i32, f: &mut Fonts, m: &DashModel, a: &DashAssets) -> PanelLayers {
+    let mut base = Canvas::new(w, h, s);
+    draw_panel_base(&mut base, f, m);
+    let pad = 3.0;
+    let items = widget_slots(m.tab)
+        .iter()
+        .map(|&(idx, (x, y, bw, bh))| {
+            let (px, py) = (((x - pad) * s).floor() as i32, ((y - pad) * s).floor() as i32);
+            let mut cv = Canvas::new(((bw + 2.0 * pad) * s).ceil() as i32 + 1, ((bh + 2.0 * pad) * s).ceil() as i32 + 1, s);
+            // shift the origin so the widget keeps using panel coordinates
+            cv.ox = -(px as f32) / s;
+            cv.oy = -(py as f32) / s;
+            draw_widget(&mut cv, f, m, a, idx);
+            (idx, px, py, cv.pm)
+        })
+        .collect();
+    PanelLayers { base: base.pm, items }
 }
 
 /// The visualizer ring of the visible media card (drawn on top of a clean background).
-fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
-    if let Some((x, y, size)) = ring_rect(m.tab) {
-        if let Some((dy, al)) = widget_anim(m, 1) {
-            let art = if m.tab == 0 { a.art_small } else { a.art_big };
-            cv.set_anim(dy, al);
-            draw_ring(cv, f, x, y, size, &m.display, art, m.accent);
-            cv.reset_anim();
-        }
+fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, tab: usize, anim: Option<(f32, f32)>, levels: &[f32; NUM_BARS], art: Option<&Pixmap>, accent: Rgba) {
+    if let (Some((x, y, size)), Some((dy, al))) = (ring_rect(tab), anim) {
+        cv.set_anim(dy, al);
+        draw_ring(cv, f, x, y, size, levels, art, accent);
+        cv.reset_anim();
     }
+}
+
+/// Ring bar lengths in half physical pixels, used to skip frames that would look identical.
+fn ring_steps(levels: &[f32; NUM_BARS], size_px: f32) -> [u16; NUM_BARS] {
+    let mut out = [0u16; NUM_BARS];
+    for (o, &v) in out.iter_mut().zip(levels.iter()) {
+        *o = (v.clamp(0.0, 1.0).powf(0.7) * size_px * 0.3).round() as u16;
+    }
+    out
 }
 
 // ============================================================================
@@ -2800,6 +3061,11 @@ struct PillWin {
     text_w: f32,
     paint_text: String,
     paint_vis: bool,
+    media_text: String, // "title - artist", rebuilt only when the media state is re-read
+    base: Pixmap,       // cached pill without bars
+    base_key: Option<PillKey>,
+    bar_steps: [u16; NUM_BARS],
+    shown_geom: Option<(i32, i32, i32, i32)>, // last presented x, y, w, h
     last_active: f64,
     vu: f32,
     live: bool,
@@ -2904,6 +3170,9 @@ struct PanelWin {
     rise: f32,
     fall: f32,
     snapshot: Option<Pixmap>,
+    layers: Option<PanelLayers>,
+    last_timeline: (f64, f64), // media (position, duration) at the last full redraw
+    ring_sig: Option<[u16; NUM_BARS]>,
     avatar_pm: Option<Pixmap>,
     avatar_loaded: bool,
     art_small: Option<Pixmap>,
@@ -2946,6 +3215,7 @@ struct App {
     accent: Rgba,
     dash_accent: Rgba,
     fonts: Fonts,
+    logo: Logo,
     media: MediaHandle,
     audio: AudioHandle,
     pill: PillWin,
@@ -3062,34 +3332,67 @@ impl App {
         (((self.pill.w_cur * self.s).round() as i32).max(1), ((self.pill.pill_h * self.s).round() as i32).max(1))
     }
 
-    fn pill_present(&mut self) {
-        if !self.pill.anchored {
-            return;
-        }
+    /// Where the pill belongs on screen: (x, y, w, h) in physical px.
+    fn pill_geom(&self) -> (i32, i32, i32, i32) {
         let (wp, hp) = self.pill_size_phys();
         let y = (self.pill.base_y - hp as f32) as i32;
         let x = if POSITION_RIGHT { (self.pill.anchor_x - wp as f32) as i32 } else { self.pill.anchor_x as i32 };
+        (x, y, wp, hp)
+    }
+
+    /// Present the pill; `dirty` limits the update to the part that changed.
+    fn pill_present(&mut self, dirty: Option<(i32, i32, i32, i32)>) {
+        if !self.pill.anchored {
+            return;
+        }
+        let g = self.pill_geom();
+        let (x, y, wp, hp) = g;
         self.pill.last_pos = Some((x, y));
-        self.pill.surf.present(self.pill.hwnd, x, y, wp, hp, 255);
+        match dirty {
+            Some(d) if self.pill.shown_geom == Some(g) => self.pill.surf.present_dirty(self.pill.hwnd, x, y, wp, hp, 255, d),
+            _ => self.pill.surf.present(self.pill.hwnd, x, y, wp, hp, 255),
+        }
+        self.pill.shown_geom = Some(g);
         if self.pill.visible {
             set_hit_rect(T_PILL, x, y, x + wp, y + hp);
         }
     }
 
     fn pill_paint(&mut self) {
-        let view = PillView {
-            w: self.pill.w_cur,
-            h: self.pill.pill_h,
-            expanded: self.pill.bars_visible || self.pill.peeking,
-            text: self.pill.paint_text.clone(),
-            show_vis: self.pill.paint_vis,
-            display: self.pill.display,
-            accent: self.accent,
+        let s = self.s;
+        let (w, h) = (self.pill.w_cur, self.pill.pill_h);
+        let expanded = self.pill.bars_visible || self.pill.peeking;
+        let show_vis = self.pill.paint_vis && (expanded || w > 26.0);
+        let steps = if show_vis { pill_bar_steps(&self.pill.display, h, s) } else { [0; NUM_BARS] };
+        let same_base = self.pill.base_key.as_ref().map_or(false, |k| {
+            k.w == w.to_bits() && k.h == h.to_bits() && k.expanded == expanded && k.show_vis == self.pill.paint_vis && k.text == self.pill.paint_text
+        });
+        if same_base && steps == self.pill.bar_steps {
+            return; // nothing visible changed
+        }
+        if same_base {
+            // only the bars moved: restore, redraw and upload just that small rectangle
+            let (x0, y0, x1, y1) = pill_bar_area(w, h, s);
+            copy_region(&mut self.pill.cv.pm, &self.pill.base, x0, y0, x1, y1);
+        } else {
+            let view = PillView { w, h, expanded, text: &self.pill.paint_text, show_vis: self.pill.paint_vis };
+            draw_pill_base(&mut self.pill.cv, &mut self.fonts, &view);
+            self.pill.base.data_mut().copy_from_slice(self.pill.cv.pm.data());
+            self.pill.base_key = Some(PillKey { w: w.to_bits(), h: h.to_bits(), expanded, show_vis: self.pill.paint_vis, text: self.pill.paint_text.clone() });
+        }
+        self.pill.bar_steps = steps;
+        if show_vis {
+            draw_pill_bars(&mut self.pill.cv, w, h, &steps, self.accent);
+        }
+        let dirty = if same_base {
+            pill_bar_area(w, h, s)
+        } else {
+            let (wp, hp) = self.pill_size_phys();
+            (0, 0, wp, hp)
         };
-        draw_pill(&mut self.pill.cv, &mut self.fonts, &view);
-        self.pill.surf.upload(&self.pill.cv.pm);
+        self.pill.surf.upload_rect(&self.pill.cv.pm, dirty.0, dirty.1, dirty.2, dirty.3);
         if self.pill.visible {
-            self.pill_present();
+            self.pill_present(if same_base { Some(dirty) } else { None });
         }
     }
 
@@ -3118,13 +3421,18 @@ impl App {
                 return;
             }
             self.pill.visible = true;
+            self.pill.base_key = None; // force a full repaint + present
+            self.pill.shown_geom = None;
             self.pill_paint();
             unsafe {
                 ShowWindow(self.pill.hwnd, SW_SHOWNOACTIVATE);
             }
             raise_overlay(self.pill.hwnd);
         } else {
-            self.pill_present();
+            self.pill_paint(); // no-op unless the taskbar height changed
+            if self.pill.shown_geom != Some(self.pill_geom()) {
+                self.pill_present(None); // the taskbar or tray moved
+            }
             raise_overlay(self.pill.hwnd);
         }
     }
@@ -3166,7 +3474,8 @@ impl App {
                     mx = nd;
                 }
             }
-            self.pill.live = fresh || mx > 0.003;
+            // a stream that only delivers silence must not keep the animation running
+            self.pill.live = mx > 0.003 || (fresh && target.iter().any(|&v| v > 0.0));
             if !self.pill.live {
                 self.pill.display = [0.0; NUM_BARS];
             }
@@ -3177,37 +3486,36 @@ impl App {
         if now - self.pill.st_t > 0.1 {
             self.pill.st = self.media.state();
             self.pill.st_t = now;
-        }
-        let text = {
             let st = &self.pill.st;
-            if !st.title.is_empty() && !st.artist.is_empty() {
+            self.pill.media_text = if !st.title.is_empty() && !st.artist.is_empty() {
                 format!("{} - {}", st.title, st.artist)
             } else if !st.title.is_empty() {
                 st.title.clone()
             } else {
                 st.artist.clone()
-            }
-        };
+            };
+        }
 
         if bars_vis {
             self.pill.peek_until = 0.0;
         }
         let popup_open = self.popup.visible;
         let peeking = !bars_vis && (now < self.pill.peek_until || popup_open);
-        let new_text = if bars_vis {
-            text
+        let new_text: &str = if bars_vis {
+            &self.pill.media_text
         } else if peeking {
-            if PEEK_SHOW_PAUSED_TITLE && self.pill.st.has_session && !text.is_empty() {
-                text
+            if PEEK_SHOW_PAUSED_TITLE && self.pill.st.has_session && !self.pill.media_text.is_empty() {
+                &self.pill.media_text
             } else {
-                "No media playing".to_string()
+                "No media playing"
             }
         } else {
-            String::new()
+            ""
         };
 
         let changed = bars_vis != self.pill.bars_visible || peeking != self.pill.peeking || new_text != self.pill.text;
         if changed {
+            let new_text = new_text.to_string();
             self.pill.bars_visible = bars_vis;
             self.pill.peeking = peeking;
             self.pill.text = new_text;
@@ -3338,7 +3646,12 @@ impl App {
         let key = arc_key(&st.thumb);
         if key != self.popup.thumb_key {
             self.popup.thumb_key = key;
-            self.popup.thumb_pm = st.thumb.as_ref().and_then(|t| thumb_to_pixmap(t)).and_then(|pm| mask_art(&pm, (76.0 * s).round() as u32, Some(8.0 * s)));
+            self.popup.thumb_pm = st
+                .thumb
+                .as_ref()
+                .and_then(|t| thumb_to_pixmap(t))
+                .and_then(|pm| mask_art(&pm, (76.0 * s).round() as u32, Some(8.0 * s)))
+                .or_else(|| self.logo.popup.clone());
         }
         let mut pos = st.position;
         if st.playing && st.duration > 0.0 {
@@ -3836,6 +4149,9 @@ impl App {
     fn render_panel_full(&mut self) {
         let m = self.make_model();
         self.panel.last_sec = m.now.s;
+        self.panel.last_timeline = (m.media.position, m.media.duration);
+        self.panel.layers = None; // content may have changed
+        self.panel.ring_sig = None;
         {
             let assets = DashAssets {
                 avatar: self.panel.avatar_pm.as_ref(),
@@ -3845,12 +4161,51 @@ impl App {
             };
             draw_panel(&mut self.panel.cv, &mut self.fonts, &m, &assets);
             if ring_rect(m.tab).is_some() {
-                self.panel.snapshot = Some(self.panel.cv.pm.clone());
-                draw_dash_ring(&mut self.panel.cv, &mut self.fonts, &m, &assets);
+                // reuse the snapshot buffer instead of allocating a new one every redraw
+                match self.panel.snapshot.as_mut() {
+                    Some(snap) => snap.data_mut().copy_from_slice(self.panel.cv.pm.data()),
+                    None => self.panel.snapshot = Some(self.panel.cv.pm.clone()),
+                }
+                let art = if m.tab == 0 { assets.art_small } else { assets.art_big };
+                let anim = widget_anim(m.intro, m.outro, 1);
+                draw_dash_ring(&mut self.panel.cv, &mut self.fonts, m.tab, anim, &m.display, art, m.accent);
             } else {
                 self.panel.snapshot = None;
             }
         }
+        self.panel.surf.upload(&self.panel.cv.pm);
+    }
+
+    /// One frame of the slide-in / slide-out animation, composed from cached layers.
+    fn render_panel_anim(&mut self) {
+        if self.panel.layers.is_none() {
+            let m = self.make_model();
+            self.panel.last_sec = m.now.s;
+            let assets = DashAssets {
+                avatar: self.panel.avatar_pm.as_ref(),
+                art_small: self.panel.art_small.as_ref(),
+                art_big: self.panel.art_big.as_ref(),
+                icons: &self.icons,
+            };
+            let (w, h) = (self.panel.surf.w, self.panel.surf.h);
+            self.panel.layers = Some(build_panel_layers(self.s, w, h, &mut self.fonts, &m, &assets));
+        }
+        let intro = if self.panel.intro_done { 99.0 } else { self.panel.opened_at.elapsed().as_secs_f32() };
+        let outro = if self.panel.state == PState::Closing { self.panel.t0.elapsed().as_secs_f32() } else { -1.0 };
+        let s = self.s;
+        let tab = self.panel.tab;
+        if let Some(layers) = self.panel.layers.as_ref() {
+            self.panel.cv.pm.data_mut().copy_from_slice(layers.base.data());
+            for (idx, x, y, pm) in &layers.items {
+                if let Some((dy, al)) = widget_anim(intro, outro, *idx) {
+                    composite(&mut self.panel.cv.pm, pm, *x, *y + (dy * s).round() as i32, al);
+                }
+            }
+        }
+        draw_panel_handle(&mut self.panel.cv, self.dash_accent);
+        let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
+        let anim = widget_anim(intro, outro, 1);
+        draw_dash_ring(&mut self.panel.cv, &mut self.fonts, tab, anim, &self.panel.display, art, self.dash_accent);
         self.panel.surf.upload(&self.panel.cv.pm);
     }
 
@@ -3874,8 +4229,8 @@ impl App {
                 self.panel.art_big = mask_art(&pm, (ring_art_diameter(300.0) * s).round() as u32, None);
             }
             None => {
-                self.panel.art_small = None;
-                self.panel.art_big = None;
+                self.panel.art_small = self.logo.small.clone();
+                self.panel.art_big = self.logo.big.clone();
             }
         }
     }
@@ -3942,6 +4297,7 @@ impl App {
         self.panel.close_a0 = self.panel.cur.2 as f32 / 255.0;
         self.panel.state = PState::Closing;
         self.panel.t0 = Instant::now();
+        self.panel.layers = None; // rebuild from the current content for the exit animation
         self.hide_preview();
         unsafe {
             SetTimer(self.panel.hwnd, ID_ANIM, 16, None);
@@ -3967,6 +4323,7 @@ impl App {
         self.panel.seek_drag = false;
         self.panel.prog_hover = false;
         self.panel.snapshot = None;
+        self.panel.layers = None;
         self.panel.closed_at = now_s();
         clear_pop_rect(2);
         self.sync_hook();
@@ -3992,8 +4349,10 @@ impl App {
                     // widgets are still sliding in: redraw the panel each frame
                     if self.panel.opened_at.elapsed().as_secs_f32() >= INTRO_TOTAL {
                         self.panel.intro_done = true;
+                        self.render_panel_full(); // final frame; also takes the ring snapshot
+                    } else {
+                        self.render_panel_anim();
                     }
-                    self.render_panel_full();
                 }
                 self.panel_present();
                 if self.panel.state == PState::Open && self.panel.intro_done {
@@ -4007,7 +4366,7 @@ impl App {
                 let p = (el / CLOSE_T).min(1.0);
                 let e = ease_in(p);
                 self.panel.cur = (fx, self.panel.close_y0 + ((28.0 * self.s) * e) as i32, (255.0 * self.panel.close_a0 * (1.0 - e)) as u8);
-                self.render_panel_full();
+                self.render_panel_anim();
                 self.panel_present();
                 if p >= 1.0 {
                     self.finish_hide_panel();
@@ -4053,9 +4412,14 @@ impl App {
             return;
         }
         self.panel.tick_n = self.panel.tick_n.wrapping_add(1);
-        let mut redraw = local_now().s != self.panel.last_sec;
-
         let st = self.media.state();
+        // the dashboard tab has a clock; the media tab only moves while playing; workspaces are static
+        let ticking = self.panel.tab == 0 || (self.panel.tab == 1 && st.playing);
+        let mut redraw = ticking && local_now().s != self.panel.last_sec;
+
+        if self.panel.tab == 1 && !st.playing && ((st.position - self.panel.last_timeline.0).abs() > 0.5 || st.duration != self.panel.last_timeline.1) {
+            redraw = true;
+        }
         let sig = (st.title.clone(), st.artist.clone(), st.playing, arc_key(&st.thumb));
         if sig != self.panel.media_sig {
             self.panel.media_sig = sig;
@@ -4114,23 +4478,28 @@ impl App {
                     mx = nd;
                 }
             }
-            self.panel.live = fresh || mx > 0.003;
+            self.panel.live = mx > 0.003 || (fresh && target.iter().any(|&v| v > 0.0));
             if !self.panel.live {
                 self.panel.display = [0.0; NUM_BARS];
             }
             let tab = self.panel.tab;
             if let Some((x, y, size)) = ring_rect(tab).filter(|_| self.panel.state == PState::Open && self.panel.intro_done) {
                 let s = self.s;
-                let (x0, y0) = (((x * s) as i32) - 2, ((y * s) as i32) - 2);
-                let (x1, y1) = ((((x + size) * s) as i32) + 2, (((y + size) * s) as i32) + 2);
-                let accent = self.dash_accent;
-                if let Some(snap) = self.panel.snapshot.as_ref() {
-                    copy_region(&mut self.panel.cv.pm, snap, x0, y0, x1, y1);
-                    let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
-                    draw_ring(&mut self.panel.cv, &mut self.fonts, x, y, size, &self.panel.display, art, accent);
-                    self.panel.surf.upload_rows(&self.panel.cv.pm, y0, y1);
+                let steps = ring_steps(&self.panel.display, size * s);
+                if self.panel.ring_sig != Some(steps) {
+                    let (x0, y0) = (((x * s) as i32) - 2, ((y * s) as i32) - 2);
+                    let (x1, y1) = ((((x + size) * s) as i32) + 2, (((y + size) * s) as i32) + 2);
+                    let accent = self.dash_accent;
+                    if let Some(snap) = self.panel.snapshot.as_ref() {
+                        copy_region(&mut self.panel.cv.pm, snap, x0, y0, x1, y1);
+                        let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
+                        draw_ring(&mut self.panel.cv, &mut self.fonts, x, y, size, &self.panel.display, art, accent);
+                        self.panel.surf.upload_rect(&self.panel.cv.pm, x0, y0, x1, y1);
+                        let (wx, wy, a) = self.panel.cur;
+                        self.panel.surf.present_dirty(self.panel.hwnd, wx, wy, self.panel.surf.w, self.panel.surf.h, a, (x0, y0, x1, y1));
+                        self.panel.ring_sig = Some(steps);
+                    }
                 }
-                self.panel_present();
             }
         }
         let want = if self.panel.live { 1000 / DASH_FPS } else { 120 };
@@ -4619,6 +4988,7 @@ fn build_app() -> Result<App, String> {
         }
         let (scr_w, scr_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let fonts = Fonts::load()?;
+        let logo = Logo::load(s);
         let ceil = |v: f32| (v * s).ceil() as i32;
 
         let (pill_w, pill_h) = (ceil(340.0), ceil(80.0));
@@ -4644,6 +5014,7 @@ fn build_app() -> Result<App, String> {
         let dash_accent = readable_accent(accent);
         let k = SMOOTHNESS / 100.0;
         let r = 60.0 / DASH_FPS.max(1) as f32;
+        let pill_r = 60.0 / FRAMERATE.max(1) as f32;
         let long_ago = now_s() - 1.0e9;
         let past = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
 
@@ -4658,6 +5029,7 @@ fn build_app() -> Result<App, String> {
             accent,
             dash_accent,
             fonts,
+            logo,
             media: spawn_media(),
             audio: spawn_audio(),
             pill: PillWin {
@@ -4685,6 +5057,11 @@ fn build_app() -> Result<App, String> {
                 text_w: 0.0,
                 paint_text: String::new(),
                 paint_vis: false,
+                media_text: String::new(),
+                base: Canvas::new(pill_w, pill_h, s).pm,
+                base_key: None,
+                bar_steps: [0; NUM_BARS],
+                shown_geom: None,
                 last_active: long_ago,
                 vu: 0.0,
                 live: false,
@@ -4694,8 +5071,9 @@ fn build_app() -> Result<App, String> {
                 popup_t: 0.0,
                 tick_ms: IDLE_TICK_MS,
                 fast_ms: (1000 / FRAMERATE.max(1)).max(1),
-                rise: 1.0 - 0.7 * k,
-                fall: 0.70 + 0.30 * k,
+                // per-tick smoothing, rescaled so FRAMERATE can be lowered without slowing the bars
+                rise: 1.0 - (0.7 * k).powf(pill_r),
+                fall: (0.70 + 0.30 * k).powf(pill_r),
             },
             popup: PopupWin {
                 hwnd: h_pop,
@@ -4764,6 +5142,9 @@ fn build_app() -> Result<App, String> {
                 rise: 1.0 - (0.7 * k).powf(r),
                 fall: (0.70 + 0.30 * k).powf(r),
                 snapshot: None,
+                layers: None,
+                last_timeline: (0.0, 0.0),
+                ring_sig: None,
                 avatar_pm: None,
                 avatar_loaded: false,
                 art_small: None,
