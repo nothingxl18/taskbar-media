@@ -1,5 +1,5 @@
 // ============================================================================
-// Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py
+// Taskbar Media + Audio Visualizer 
 //   * taskbar pill (idle circle <-> media text + visualizer bars), anchored next to the tray
 //   * click the pill -> compact popup player; right-click -> quit popup
 //   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
@@ -443,10 +443,64 @@ struct Glyph {
     bmp: Vec<u8>,
 }
 
+/// Extra Windows fonts used for characters the main UI font lacks (CJK, Indic, Thai, symbols...).
+/// Each one is only read from disk the first time a title actually needs it.
+struct Fallback {
+    names: &'static [&'static str],
+    font: std::cell::OnceCell<Option<Font>>,
+}
+
+const FALLBACKS: &[&[&str]] = &[
+    &["seguisym.ttf"],                                  // symbols, arrows, misc
+    &["nirmala.ttf", "Nirmala.ttc"],                    // Bengali, Hindi, Tamil, other Indic
+    &["msyh.ttc", "msyh.ttf", "msjh.ttc", "simsun.ttc"], // Chinese (also kanji / hanja)
+    &["YuGothM.ttc", "yugothic.ttf", "meiryo.ttc", "msgothic.ttc"], // Japanese kana
+    &["malgun.ttf"],                                    // Korean
+    &["leelawui.ttf", "tahoma.ttf"],                    // Thai, Lao
+    &["segoeui.ttf", "arial.ttf"],                      // Arabic, Hebrew, Cyrillic, Greek
+];
+
+/// The font that should draw `ch`: the requested one if it has the glyph, else the first fallback that does.
+fn pick_font<'a>(fonts: &'a [Font], fb: &'a [Fallback], id: FontId, ch: char, hint: u8) -> &'a Font {
+    let primary = &fonts[id as usize];
+    if ch.is_ascii() || id == FontId::Icons || primary.lookup_glyph_index(ch) != 0 {
+        return primary;
+    }
+    // a Japanese / Korean title tries its own font first so kanji / hanja keep matching letterforms
+    let first = match hint {
+        1 => Some(3), // Japanese
+        2 => Some(4), // Korean
+        _ => None,
+    };
+    for i in first.into_iter().chain((0..fb.len()).filter(|&i| Some(i) != first)) {
+        let f = &fb[i];
+        if let Some(font) = f.font.get_or_init(|| read_font(f.names).and_then(parse_font)).as_ref() {
+            if font.lookup_glyph_index(ch) != 0 {
+                return font;
+            }
+        }
+    }
+    primary
+}
+
+/// Script hint for a whole string: 1 = contains kana (Japanese), 2 = contains hangul (Korean), 0 = other.
+fn script_hint(s: &str) -> u8 {
+    let mut hint = 0;
+    for c in s.chars() {
+        match c as u32 {
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => return 1,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => hint = 2,
+            _ => {}
+        }
+    }
+    hint
+}
+
 struct Fonts {
     fonts: Vec<Font>,
+    fallbacks: Vec<Fallback>,
     has_icons: bool,
-    cache: HashMap<(u8, char, u32), Glyph>,
+    cache: HashMap<(u8, u8, char, u32), Glyph>,
 }
 
 fn read_font(names: &[&str]) -> Option<Vec<u8>> {
@@ -475,16 +529,17 @@ impl Fonts {
         let icons_opt = read_font(&["SegoeIcons.ttf", "segmdl2.ttf"]).and_then(parse_font);
         let has_icons = icons_opt.is_some();
         let icons = icons_opt.unwrap_or_else(|| parse_font(ui_bytes.clone()).unwrap());
-        Ok(Fonts { fonts: vec![ui, semi, bold, mono, monob, icons], has_icons, cache: HashMap::new() })
+        let fallbacks = FALLBACKS.iter().map(|n| Fallback { names: n, font: std::cell::OnceCell::new() }).collect();
+        Ok(Fonts { fonts: vec![ui, semi, bold, mono, monob, icons], fallbacks, has_icons, cache: HashMap::new() })
     }
 
     fn font(&self, id: FontId) -> &Font {
         &self.fonts[id as usize]
     }
 
-    fn glyph(&mut self, id: FontId, ch: char, px: f32) -> &Glyph {
-        let key = (id as u8, ch, (px * 8.0) as u32);
-        let font = &self.fonts[id as usize];
+    fn glyph(&mut self, id: FontId, ch: char, px: f32, hint: u8) -> &Glyph {
+        let key = (id as u8, hint, ch, (px * 8.0) as u32);
+        let font = pick_font(&self.fonts, &self.fallbacks, id, ch, hint);
         self.cache.entry(key).or_insert_with(|| {
             let (m, bmp) = font.rasterize(ch, px);
             Glyph { w: m.width, h: m.height, xmin: m.xmin, ymin: m.ymin, adv: m.advance_width, bmp }
@@ -494,8 +549,8 @@ impl Fonts {
     /// width in logical px
     fn width(&self, scale: f32, id: FontId, size: f32, s: &str) -> f32 {
         let px = size * scale;
-        let font = self.font(id);
-        let w: f32 = s.chars().map(|c| font.metrics(c, px).advance_width).sum();
+        let hint = script_hint(s);
+        let w: f32 = s.chars().map(|c| pick_font(&self.fonts, &self.fallbacks, id, c, hint).metrics(c, px).advance_width).sum();
         w / scale
     }
 
@@ -505,13 +560,13 @@ impl Fonts {
         }
         // one pass: keep a running width instead of re-measuring the whole string per character
         let px = size * scale;
-        let font = self.font(id);
-        let ellipsis = font.metrics('\u{2026}', px).advance_width;
+        let hint = script_hint(s);
+        let ellipsis = self.font(id).metrics('\u{2026}', px).advance_width;
         let limit = max_w * scale;
         let mut used = 0.0f32;
         let mut out = String::new();
         for ch in s.chars() {
-            used += font.metrics(ch, px).advance_width;
+            used += pick_font(&self.fonts, &self.fallbacks, id, ch, hint).metrics(ch, px).advance_width;
             if used + ellipsis > limit {
                 break;
             }
@@ -527,10 +582,11 @@ impl Fonts {
             return;
         }
         let px = size * cv.s;
+        let hint = script_hint(s);
         // left-aligned text needs no measuring pass; otherwise use the cached glyph advances
         let w: f32 = match al {
             Al::L => 0.0,
-            _ => s.chars().map(|c| self.glyph(id, c, px).adv).sum(),
+            _ => s.chars().map(|c| self.glyph(id, c, px, hint).adv).sum(),
         };
         let xs = (x + cv.ox) * cv.s;
         let mut pen = match al {
@@ -552,7 +608,7 @@ impl Fonts {
         }
         let data = cv.pm.data_mut();
         for ch in s.chars() {
-            let g = self.glyph(id, ch, px);
+            let g = self.glyph(id, ch, px, hint);
             let gx = (pen + g.xmin as f32).round() as i32;
             let gy = (baseline - g.ymin as f32 - g.h as f32).round() as i32;
             pen += g.adv;
