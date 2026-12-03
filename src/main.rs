@@ -132,6 +132,7 @@ const ID_PREVIEW: usize = 7;
 const ID_PHIDE: usize = 8;
 const WM_APP_OUTSIDE: u32 = WM_APP + 1; // wParam = popup index (0 media popup, 1 quit popup, 2 dashboard)
 const WM_APP_TOP: u32 = WM_APP + 2; // foreground window changed
+const WM_APP_AUDIO: u32 = WM_APP + 5; // audio started after silence: wake the pill's timer
 const HOTKEY_ID: i32 = 1;
 
 // ----------------------------------------------------------------------------
@@ -445,9 +446,52 @@ struct Glyph {
 
 /// Extra Windows fonts used for characters the main UI font lacks (CJK, Indic, Thai, symbols...).
 /// Each one is only read from disk the first time a title actually needs it.
+struct FallbackState {
+    font: OnceLock<Option<Font>>,
+    started: AtomicBool,
+}
+
 struct Fallback {
     names: &'static [&'static str],
-    font: std::cell::OnceCell<Option<Font>>,
+    st: Arc<FallbackState>,
+}
+
+const WM_APP_FONTS: u32 = WM_APP + 4; // a fallback font finished loading
+
+/// Read + parse a fallback font on a background thread (big CJK fonts take a while), then tell the UI.
+fn request_fallback(f: &Fallback) {
+    if f.st.started.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (st, names) = (f.st.clone(), f.names);
+    std::thread::spawn(move || {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+        let font = read_font(names).and_then(parse_font);
+        let _ = st.font.set(font);
+        unsafe {
+            PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_FONTS, 0, 0);
+        }
+    });
+}
+
+/// Which fallback fonts (indices into FALLBACKS) can hold this character, best first.
+fn fallback_slots(ch: char, hint: u8) -> &'static [usize] {
+    match ch as u32 {
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => &[3, 2],
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => &[4],
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFF65 | 0xFFA0..=0xFFEF | 0xF900..=0xFAFF => match hint {
+            1 => &[3, 2, 4],
+            2 => &[4, 2, 3],
+            _ => &[2, 3, 4],
+        },
+        0x0900..=0x0DFF => &[1],
+        0x0E00..=0x0EFF => &[5],
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => &[6],
+        0x2000..=0x2BFF | 0x1F000..=0x1FAFF => &[0, 6],
+        _ => &[6, 0],
+    }
 }
 
 const FALLBACKS: &[&[&str]] = &[
@@ -460,24 +504,24 @@ const FALLBACKS: &[&[&str]] = &[
     &["segoeui.ttf", "arial.ttf"],                      // Arabic, Hebrew, Cyrillic, Greek
 ];
 
-/// The font that should draw `ch`: the requested one if it has the glyph, else the first fallback that does.
+/// The font that should draw `ch`: the requested one if it has the glyph, else a loaded fallback that does.
+/// Never blocks: a fallback that is not loaded yet is requested in the background and the UI is told
+/// (WM_APP_FONTS) to redraw once it arrives.
 fn pick_font<'a>(fonts: &'a [Font], fb: &'a [Fallback], id: FontId, ch: char, hint: u8) -> &'a Font {
     let primary = &fonts[id as usize];
     if ch.is_ascii() || id == FontId::Icons || primary.lookup_glyph_index(ch) != 0 {
         return primary;
     }
-    // a Japanese / Korean title tries its own font first so kanji / hanja keep matching letterforms
-    let first = match hint {
-        1 => Some(3), // Japanese
-        2 => Some(4), // Korean
-        _ => None,
-    };
-    for i in first.into_iter().chain((0..fb.len()).filter(|&i| Some(i) != first)) {
+    for &i in fallback_slots(ch, hint) {
         let f = &fb[i];
-        if let Some(font) = f.font.get_or_init(|| read_font(f.names).and_then(parse_font)).as_ref() {
-            if font.lookup_glyph_index(ch) != 0 {
-                return font;
+        match f.st.font.get() {
+            Some(Some(font)) => {
+                if font.lookup_glyph_index(ch) != 0 {
+                    return font;
+                }
             }
+            Some(None) => {}
+            None => request_fallback(f),
         }
     }
     primary
@@ -529,7 +573,7 @@ impl Fonts {
         let icons_opt = read_font(&["SegoeIcons.ttf", "segmdl2.ttf"]).and_then(parse_font);
         let has_icons = icons_opt.is_some();
         let icons = icons_opt.unwrap_or_else(|| parse_font(ui_bytes.clone()).unwrap());
-        let fallbacks = FALLBACKS.iter().map(|n| Fallback { names: n, font: std::cell::OnceCell::new() }).collect();
+        let fallbacks = FALLBACKS.iter().map(|n| Fallback { names: n, st: Arc::new(FallbackState { font: OnceLock::new(), started: AtomicBool::new(false) }) }).collect();
         Ok(Fonts { fonts: vec![ui, semi, bold, mono, monob, icons], fallbacks, has_icons, cache: HashMap::new() })
     }
 
@@ -1325,6 +1369,30 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Install the global mouse hook on a dedicated thread. A low-level hook runs on the thread that
+/// installed it, and Windows waits for it on every mouse move system-wide, so it must never share
+/// a thread with painting or font loading, or the whole PC's cursor stutters.
+fn spawn_mouse_hook() -> bool {
+    let (tx, rx) = mpsc::channel::<bool>();
+    std::thread::spawn(move || unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
+        if hook.is_null() {
+            log(&format!("mouse hook FAILED (err={})", GetLastError()));
+            let _ = tx.send(false);
+            return;
+        }
+        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let _ = tx.send(true);
+        let mut msg: MSG = mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        UnhookWindowsHookEx(hook);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+}
+
 unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, _ev: u32, _hwnd: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
     PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_TOP, 0, 0);
 }
@@ -1440,12 +1508,14 @@ enum MediaCmd {
     Toggle,
     Next,
     Seek(f64), // absolute timeline position in seconds
+    Poll,      // just refresh now (wake-up call, no command)
 }
 
 struct MediaHandle {
     state: Arc<Mutex<MediaState>>,
     tx: mpsc::Sender<MediaCmd>,
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>, // true while something on screen shows media info
 }
 
 impl MediaHandle {
@@ -1469,8 +1539,16 @@ impl MediaHandle {
         let _ = self.tx.send(MediaCmd::Seek(abs_secs));
     }
 
+    /// Poll only while the pill text, popup or dashboard is showing media info; otherwise sleep.
+    fn set_active(&self, on: bool) {
+        if self.active.swap(on, Ordering::Relaxed) != on && on {
+            let _ = self.tx.send(MediaCmd::Poll);
+        }
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(MediaCmd::Poll); // wake the thread so it can exit
     }
 }
 
@@ -1478,9 +1556,10 @@ fn spawn_media() -> MediaHandle {
     let state = Arc::new(Mutex::new(MediaState::empty()));
     let (tx, rx) = mpsc::channel::<MediaCmd>();
     let stop = Arc::new(AtomicBool::new(false));
-    let (s2, st2) = (state.clone(), stop.clone());
-    std::thread::spawn(move || media_thread(s2, rx, st2));
-    MediaHandle { state, tx, stop }
+    let active = Arc::new(AtomicBool::new(false));
+    let (s2, st2, a2) = (state.clone(), stop.clone(), active.clone());
+    std::thread::spawn(move || media_thread(s2, rx, st2, a2));
+    MediaHandle { state, tx, stop, active }
 }
 
 fn pretty_source(aumid: &str) -> String {
@@ -1588,8 +1667,12 @@ fn poll_session(
 }
 
 fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager, cmd: MediaCmd) {
+    if let MediaCmd::Poll = cmd {
+        return;
+    }
     if let Ok(s) = mgr.GetCurrentSession() {
         let r = match cmd {
+            MediaCmd::Poll => return,
             MediaCmd::Prev => s.TrySkipPreviousAsync().and_then(|a| a.get()),
             MediaCmd::Next => s.TrySkipNextAsync().and_then(|a| a.get()),
             MediaCmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
@@ -1601,7 +1684,7 @@ fn run_media_cmd(mgr: &windows::Media::Control::GlobalSystemMediaTransportContro
     }
 }
 
-fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, stop: Arc<AtomicBool>) {
+fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, stop: Arc<AtomicBool>, active: Arc<AtomicBool>) {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
@@ -1633,7 +1716,10 @@ fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, sto
                 Err(e) => log(&format!("media poll failed: {}", e)),
             },
         }
-        // wait for the next poll; a command wakes us early (and triggers a refresh)
+        // nothing on screen needs media info: sleep until woken (a wake-up or command ends the wait)
+        if !active.load(Ordering::Relaxed) {
+            delay = 600.0;
+        }
         let deadline = Instant::now() + Duration::from_secs_f64(delay);
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -1643,7 +1729,8 @@ fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, sto
             if left.is_zero() {
                 break;
             }
-            match rx.recv_timeout(left.min(Duration::from_millis(500))) {
+            match rx.recv_timeout(left) {
+                Ok(MediaCmd::Poll) => break,
                 Ok(cmd) => {
                     run_media_cmd(&mgr, cmd);
                     std::thread::sleep(Duration::from_millis(250));
@@ -1666,6 +1753,7 @@ struct AudioOut {
 struct AudioHandle {
     out: Arc<Mutex<AudioOut>>,
     stop: Arc<AtomicBool>,
+    thread: std::thread::Thread,
 }
 
 impl AudioHandle {
@@ -1682,6 +1770,7 @@ impl AudioHandle {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.thread.unpark();
     }
 }
 
@@ -1689,14 +1778,18 @@ fn spawn_audio() -> AudioHandle {
     let out = Arc::new(Mutex::new(AudioOut { target: [0.0; NUM_BARS], vu: 0.0, last_data: None }));
     let stop = Arc::new(AtomicBool::new(false));
     let (o2, s2) = (out.clone(), stop.clone());
-    std::thread::spawn(move || audio_thread(o2, s2));
-    AudioHandle { out, stop }
+    let h = std::thread::spawn(move || audio_thread(o2, s2));
+    AudioHandle { out, stop, thread: h.thread().clone() }
 }
 
 fn sleep_interruptible(stop: &AtomicBool, secs: f64) {
     let end = Instant::now() + Duration::from_secs_f64(secs);
-    while !stop.load(Ordering::Relaxed) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(100));
+    while !stop.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::park_timeout(left); // one wait; stop() unparks us
     }
 }
 
@@ -1711,6 +1804,7 @@ struct AudioProc {
     scratch: Vec<rustfft::num_complex::Complex<f32>>,
     peak: f32,
     decay: f32,
+    active: bool, // last published block was loud enough to show bars
 }
 
 impl AudioProc {
@@ -1758,6 +1852,7 @@ impl AudioProc {
             fft,
             scratch: vec![rustfft::num_complex::Complex::new(0.0, 0.0); BLOCK],
             peak: MIN_PEAK,
+            active: false,
             decay,
         }
     }
@@ -1785,12 +1880,20 @@ impl AudioProc {
         }
     }
 
-    fn publish(&self, target: [f32; NUM_BARS], vu: f32) {
+    fn publish(&mut self, target: [f32; NUM_BARS], vu: f32) {
         if let Ok(mut o) = self.out.lock() {
             o.target = target;
             o.vu = vu;
             o.last_data = Some(Instant::now());
         }
+        // silence -> sound: wake the UI thread, whose timer sleeps while nothing plays
+        let loud = vu > 0.02;
+        if loud && !self.active {
+            unsafe {
+                PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_AUDIO, 0, 0);
+            }
+        }
+        self.active = loud;
     }
 
     fn process(&mut self) {
@@ -1863,12 +1966,9 @@ fn run_capture(out: &Arc<Mutex<AudioOut>>, stop: &Arc<AtomicBool>) -> Result<(),
     stream.play().map_err(|e| e.to_string())?;
     log(&format!("audio capture started on '{}' ({} ch, {} Hz)", out_name, channels, rate));
     loop {
-        let end = Instant::now() + Duration::from_secs_f64(DEVICE_CHECK_SECONDS);
-        while Instant::now() < end {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        sleep_interruptible(stop, DEVICE_CHECK_SECONDS);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
         let current = host.default_output_device().and_then(|d| d.name().ok()).unwrap_or_else(|| out_name.clone());
         if current != out_name {
@@ -3309,19 +3409,17 @@ impl App {
         MAIN_HWND.store(self.pill.hwnd as isize, Ordering::Relaxed);
         unsafe {
             SetTimer(self.pill.hwnd, ID_TICK, IDLE_TICK_MS, None);
-            SetTimer(self.pill.hwnd, ID_TOP, 500, None);
+            SetTimer(self.pill.hwnd, ID_TOP, 1500, None);
             self.event_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
             if RegisterHotKey(self.pill.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, 0x44) == 0 {
                 log("could not register the Ctrl+Alt+D hotkey (already in use?)");
             }
         }
-        unsafe {
-            self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
-            if self.mouse_hook.is_null() {
-                log(&format!("mouse hook FAILED (err={}); falling back to window messages", GetLastError()));
-            } else {
-                log("global mouse hook installed");
-            }
+        if spawn_mouse_hook() {
+            self.mouse_hook = 1usize as HHOOK; // marker: the hook lives on its own thread
+            log("global mouse hook installed (own thread)");
+        } else {
+            log("mouse hook failed; falling back to window messages");
         }
         self.pill_relayout();
         self.pill_keep_on_top();
@@ -3493,6 +3591,12 @@ impl App {
         }
     }
 
+    /// Tell the media thread whether anything on screen currently shows media info.
+    fn media_demand_sync(&mut self) {
+        let want = self.pill.bars_visible || self.pill.peeking || self.popup.visible || self.panel.visible;
+        self.media.set_active(want);
+    }
+
     fn pill_update(&mut self) {
         if self.closing {
             return;
@@ -3587,18 +3691,36 @@ impl App {
             self.close_quit_popup();
         }
 
-        // adaptive tick: full frame rate only while something is moving
-        let want = if self.pill.live || self.pill.animating {
-            self.pill.fast_ms
-        } else if self.popup.visible {
-            POPUP_TICK_MS
+        self.media_demand_sync();
+
+        // adaptive tick: full frame rate only while something is moving; no timer at all when the pill
+        // is a collapsed circle and nothing plays (WM_APP_AUDIO, a click or a popup wakes it again)
+        let idle = !self.pill.live
+            && !self.pill.animating
+            && !self.pill.bars_visible
+            && !self.pill.peeking
+            && !self.popup.visible
+            && !self.quit.visible;
+        if idle {
+            if self.pill.tick_ms != 0 {
+                self.pill.tick_ms = 0;
+                unsafe {
+                    KillTimer(self.pill.hwnd, ID_TICK);
+                }
+            }
         } else {
-            IDLE_TICK_MS
-        };
-        if want != self.pill.tick_ms {
-            self.pill.tick_ms = want;
-            unsafe {
-                SetTimer(self.pill.hwnd, ID_TICK, want, None);
+            let want = if self.pill.live || self.pill.animating {
+                self.pill.fast_ms
+            } else if self.popup.visible {
+                POPUP_TICK_MS
+            } else {
+                IDLE_TICK_MS
+            };
+            if want != self.pill.tick_ms {
+                self.pill.tick_ms = want;
+                unsafe {
+                    SetTimer(self.pill.hwnd, ID_TICK, want, None);
+                }
             }
         }
 
@@ -3676,6 +3798,25 @@ impl App {
             }
             WM_HOTKEY => {
                 self.toggle_panel();
+                Some(0)
+            }
+            WM_APP_AUDIO => {
+                self.pill_update();
+                Some(0)
+            }
+            WM_APP_FONTS => {
+                // a fallback font arrived: drop glyphs cached with the placeholder box and redraw
+                self.fonts.cache.clear();
+                self.pill.base_key = None;
+                self.pill_relayout();
+                self.pill_paint();
+                if self.popup.visible {
+                    self.popup_draw(true);
+                }
+                if self.panel.visible && self.panel.state == PState::Open {
+                    self.render_panel_full();
+                    self.panel_present();
+                }
                 Some(0)
             }
             _ => None,
@@ -3905,6 +4046,7 @@ impl App {
         let m = (12.0 * s) as i32;
         set_pop_rect(1, x + m, y + m, x + qw - m, y + qh - m);
         self.sync_hook();
+        self.pill_update(); // keeps the timer running so Esc can close the popup
     }
 
     fn close_quit_popup(&mut self) {
@@ -4329,6 +4471,7 @@ impl App {
         self.panel.cur = (fx, fy + (40.0 * self.s) as i32, 0);
         self.panel_present();
         self.panel.visible = true;
+        self.media_demand_sync();
         unsafe {
             self.panel.fg_at_open = GetForegroundWindow();
             ShowWindow(self.panel.hwnd, SW_SHOWNOACTIVATE);
@@ -4372,6 +4515,7 @@ impl App {
         self.hide_preview();
         self.panel.state = PState::Hidden;
         self.panel.visible = false;
+        self.media_demand_sync();
         self.panel.drag_y0 = None;
         self.panel.tracking = false;
         self.panel.win_hover = None;
@@ -4988,7 +5132,7 @@ impl App {
                 self.event_hook = null_mut();
             }
             if !self.mouse_hook.is_null() {
-                UnhookWindowsHookEx(self.mouse_hook);
+                PostThreadMessageW(HOOK_THREAD_ID.load(Ordering::Relaxed), WM_QUIT, 0, 0); // thread unhooks itself
                 self.mouse_hook = null_mut();
             }
             for h in [self.pill.hwnd, self.popup.hwnd, self.quit.hwnd, self.dock.hwnd, self.panel.hwnd, self.preview.hwnd] {
