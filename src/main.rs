@@ -1,4 +1,4 @@
-// ============================================================================
+=// ============================================================================
 // Taskbar Media + Audio Visualizer  --  Rust port of taskbar_media.py
 //   * taskbar pill (idle circle <-> media text + visualizer bars), anchored next to the tray
 //   * click the pill -> compact popup player; right-click -> quit popup
@@ -583,8 +583,10 @@ impl Fonts {
 
     fn glyph(&mut self, id: FontId, ch: char, px: f32, hint: u8) -> &Glyph {
         let key = (id as u8, hint, ch, (px * 8.0) as u32);
-        let font = pick_font(&self.fonts, &self.fallbacks, id, ch, hint);
+        let (fonts, fallbacks) = (&self.fonts, &self.fallbacks);
         self.cache.entry(key).or_insert_with(|| {
+            // only needed on a cache miss
+            let font = pick_font(fonts, fallbacks, id, ch, hint);
             let (m, bmp) = font.rasterize(ch, px);
             Glyph { w: m.width, h: m.height, xmin: m.xmin, ymin: m.ymin, adv: m.advance_width, bmp }
         })
@@ -683,6 +685,8 @@ struct Canvas {
     pm: Pixmap,
     s: f32,
     mask: Option<Mask>,
+    mask_key: [u32; 4],                 // physical rectangle `mask` was built for
+    spare_mask: Option<Mask>,           // last clip mask, kept for reuse
     clip: Option<(i32, i32, i32, i32)>, // physical x0,y0,x1,y1
     ox: f32,                            // logical offset applied to everything drawn (widget animation)
     oy: f32,
@@ -767,7 +771,7 @@ fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 
 impl Canvas {
     fn new(w: i32, h: i32, s: f32) -> Canvas {
-        Canvas { pm: Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("pixmap"), s, mask: None, clip: None, ox: 0.0, oy: 0.0, alpha: 1.0 }
+        Canvas { pm: Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("pixmap"), s, mask: None, mask_key: [0; 4], spare_mask: None, clip: None, ox: 0.0, oy: 0.0, alpha: 1.0 }
     }
 
     fn clear(&mut self) {
@@ -796,19 +800,27 @@ impl Canvas {
         let (x, y) = (x + self.ox, y + self.oy);
         let (x0, y0, x1, y1) = ((x * s) as i32, (y * s) as i32, ((x + w) * s) as i32, ((y + h) * s) as i32);
         self.clip = Some((x0, y0, x1, y1));
-        if let Some(mut m) = Mask::new(self.pm.width(), self.pm.height()) {
-            if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, 0.0) {
-                m.fill_path(&p, FillRule::Winding, false, Transform::identity());
+        let key = [(x * s).to_bits(), (y * s).to_bits(), (w * s).to_bits(), (h * s).to_bits()];
+        if let Some(m) = self.mask.take().or_else(|| self.spare_mask.take()) {
+            if key == self.mask_key {
                 self.mask = Some(m);
                 return;
             }
         }
-        self.mask = None;
+        if let Some(mut m) = Mask::new(self.pm.width(), self.pm.height()) {
+            if let Some(p) = rrect_path(x * s, y * s, w * s, h * s, 0.0) {
+                m.fill_path(&p, FillRule::Winding, false, Transform::identity());
+                self.mask = Some(m);
+                self.mask_key = key;
+            }
+        }
     }
 
     fn clear_clip(&mut self) {
         self.clip = None;
-        self.mask = None;
+        if let Some(m) = self.mask.take() {
+            self.spare_mask = Some(m);
+        }
     }
 
     fn stroke_style(&self, width: f32) -> Stroke {
@@ -2052,7 +2064,11 @@ fn fetch_weather() -> Result<Weather, String> {
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1&temperature_unit={}",
         WEATHER_LAT, WEATHER_LON, unit
     );
-    let v: serde_json::Value = ureq::get(&url)
+    // Windows' own TLS (schannel) instead of a bundled rustls: noticeably smaller exe
+    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).build();
+    let v: serde_json::Value = agent
+        .get(&url)
         .timeout(Duration::from_secs(8))
         .call()
         .map_err(|e| e.to_string())?
@@ -2426,6 +2442,18 @@ fn popup_prog_rect() -> (f32, f32, f32, f32) {
     (62.0, 110.0, 211.0, 22.0)
 }
 
+/// Dotted VU meter (8 dots, lit from the bottom).
+fn draw_vu_dots(cv: &mut Canvas, vu: f32) {
+    let dots = 8usize;
+    let lit = ((vu.clamp(0.0, 1.0) * dots as f32).round() as usize).min(dots);
+    let spacing = (76.0 - dots as f32 * 4.0) / (dots as f32 + 1.0);
+    for i in 0..dots {
+        let y = 27.0 + spacing + i as f32 * (4.0 + spacing) + 2.0;
+        let on = i >= dots - lit;
+        cv.circle(302.0, y, 2.0, if on { VU_RED } else { P_TRACK });
+    }
+}
+
 fn draw_popup(cv: &mut Canvas, f: &mut Fonts, v: &PopupView, thumb: Option<&Pixmap>) {
     cv.clear();
     cv.rrect(12.0, 12.0, 311.0, 136.0, 12.0, P_BG);
@@ -2456,16 +2484,7 @@ fn draw_popup(cv: &mut Canvas, f: &mut Fonts, v: &PopupView, thumb: Option<&Pixm
     f.draw(cv, FontId::Icons, 16.0, r[1].0 + 15.0, r[1].1 + 15.0, if v.playing { "\u{E769}" } else { "\u{E768}" }, v.accent, Al::C);
     f.draw(cv, FontId::Icons, 15.0, r[2].0 + 13.0, r[2].1 + 13.0, "\u{E893}", P_FG, Al::C);
 
-    // dotted VU meter (8 dots, lit from the bottom)
-    let dots = 8usize;
-    let lit = ((v.vu.clamp(0.0, 1.0) * dots as f32).round() as usize).min(dots);
-    let spacing = (76.0 - dots as f32 * 4.0) / (dots as f32 + 1.0);
-    for i in 0..dots {
-        let y = 27.0 + spacing + i as f32 * (4.0 + spacing) + 2.0;
-        let on = i >= dots - lit;
-        cv.circle(302.0, y, 2.0, if on { VU_RED } else { P_TRACK });
-    }
-
+    draw_vu_dots(cv, v.vu);
     // timeline
     f.draw(cv, FontId::Ui, 11.0, 60.0, 121.0, &v.pos_txt, P_SUB, Al::R);
     cv.rrect(68.0, 119.0, 199.0, 4.0, 2.0, P_TRACK);
@@ -3878,8 +3897,26 @@ impl App {
             hover: self.popup.hover,
             knob,
         };
-        if !force && self.popup.sig.as_ref() == Some(&sig) {
-            return;
+        if !force {
+            if let Some(old) = self.popup.sig.as_mut() {
+                if *old == sig {
+                    return;
+                }
+                let lit = old.lit;
+                old.lit = sig.lit;
+                if *old == sig && self.popup.visible {
+                    // only the meter moved: repaint and upload just that strip
+                    self.popup.cv.rect(299.0, 30.0, 6.0, 70.0, P_BG);
+                    draw_vu_dots(&mut self.popup.cv, vu);
+                    let (x0, y0) = ((299.0 * s) as i32 - 1, (30.0 * s) as i32 - 1);
+                    let (x1, y1) = ((305.0 * s).ceil() as i32 + 1, (100.0 * s).ceil() as i32 + 1);
+                    self.popup.surf.upload_rect(&self.popup.cv.pm, x0, y0, x1, y1);
+                    let (px, py) = self.popup.pos;
+                    self.popup.surf.present_dirty(self.popup.hwnd, px, py, self.popup.w, self.popup.h, 255, (x0, y0, x1, y1));
+                    return;
+                }
+                old.lit = lit;
+            }
         }
         self.popup.sig = Some(sig);
         let view = PopupView { title, artist: st.artist, playing: st.playing, pos_txt, dur_txt, frac, vu, hover: self.popup.hover, knob, accent: self.accent };
@@ -4328,7 +4365,10 @@ impl App {
             uptime: self.stats.uptime.clone(),
             ram: self.stats.ram,
             cpu: self.stats.cpu,
-            threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            threads: {
+                static THREADS: OnceLock<usize> = OnceLock::new();
+                *THREADS.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+            },
             media: self.media.state(),
             display: self.panel.display,
             weather,
