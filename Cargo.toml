@@ -10,8 +10,9 @@ tiny-skia = "0.11"
 rustfft = "6"
 cpal = "0.15"
 serde_json = "1"
-ureq = { version = "2", features = ["json"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
+native-tls = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 
 [dependencies.windows-sys]
 version = "0.59"
