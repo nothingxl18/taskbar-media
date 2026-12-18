@@ -30,7 +30,7 @@ use tiny_skia::{Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, 
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DwmFlush, DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
     DWMWA_CLOAKED, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -1390,7 +1390,7 @@ fn spawn_mouse_hook() -> bool {
     let (tx, rx) = mpsc::channel::<bool>();
     std::thread::spawn(move || unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
+        let mut hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
         if hook.is_null() {
             log(&format!("mouse hook FAILED (err={})", GetLastError()));
             let _ = tx.send(false);
@@ -1399,7 +1399,18 @@ fn spawn_mouse_hook() -> bool {
         HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
         let _ = tx.send(true);
         let mut msg: MSG = mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        // Windows can silently drop a low-level hook (e.g. after a system stall), which would leave
+        // the pill ignoring the mouse. It cannot be detected, so install a fresh one every 30 s.
+        SetTimer(null_mut(), 0, 30_000, None);
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                let fresh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), GetModuleHandleW(null()), 0);
+                if !fresh.is_null() {
+                    UnhookWindowsHookEx(hook);
+                    hook = fresh;
+                }
+            }
+        }
         UnhookWindowsHookEx(hook);
     });
     rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
@@ -1817,6 +1828,7 @@ struct AudioProc {
     peak: f32,
     decay: f32,
     active: bool, // last published block was loud enough to show bars
+    woke_at: Instant, // last time the UI thread was woken
 }
 
 impl AudioProc {
@@ -1865,6 +1877,7 @@ impl AudioProc {
             scratch: vec![rustfft::num_complex::Complex::new(0.0, 0.0); BLOCK],
             peak: MIN_PEAK,
             active: false,
+            woke_at: Instant::now(),
             decay,
         }
     }
@@ -1900,7 +1913,10 @@ impl AudioProc {
         }
         // silence -> sound: wake the UI thread, whose timer sleeps while nothing plays
         let loud = vu > 0.02;
-        if loud && !self.active {
+        // Loopback sends no blocks at all while nothing plays, so `active` can stay true across a pause,
+        // and a posted message can be lost. Therefore also repeat the wake-up once a second.
+        if loud && (!self.active || self.woke_at.elapsed() >= Duration::from_secs(1)) {
+            self.woke_at = Instant::now();
             unsafe {
                 PostMessageW(MAIN_HWND.load(Ordering::Relaxed) as HWND, WM_APP_AUDIO, 0, 0);
             }
@@ -1968,7 +1984,13 @@ fn run_capture(out: &Arc<Mutex<AudioOut>>, stop: &Arc<AtomicBool>) -> Result<(),
     let fmt = cfg.sample_format();
     let stream_cfg: cpal::StreamConfig = cfg.into();
     let mut proc = AudioProc::new(rate, channels, out.clone());
-    let err_fn = |e: cpal::StreamError| log(&format!("audio stream error: {}", e));
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_cb = failed.clone();
+    let err_fn = move |e: cpal::StreamError| {
+        if !failed_cb.swap(true, Ordering::Relaxed) {
+            log(&format!("audio stream error: {}", e));
+        }
+    };
     let stream = match fmt {
         cpal::SampleFormat::F32 => device.build_input_stream(&stream_cfg, move |d: &[f32], _: &cpal::InputCallbackInfo| proc.push_f32(d), err_fn, None),
         cpal::SampleFormat::I16 => device.build_input_stream(&stream_cfg, move |d: &[i16], _: &cpal::InputCallbackInfo| proc.push_i16(d), err_fn, None),
@@ -1980,6 +2002,10 @@ fn run_capture(out: &Arc<Mutex<AudioOut>>, stop: &Arc<AtomicBool>) -> Result<(),
     loop {
         sleep_interruptible(stop, DEVICE_CHECK_SECONDS);
         if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if failed.load(Ordering::Relaxed) {
+            log("restarting audio capture after a stream error");
             return Ok(());
         }
         let current = host.default_output_device().and_then(|d| d.name().ok()).unwrap_or_else(|| out_name.clone());
@@ -3252,6 +3278,8 @@ struct PillWin {
     fast_ms: u32,
     rise: f32,
     fall: f32,
+    step_at: Instant,  // last bar smoothing step
+    stall_logged: f64, // rate limit for the stall log
 }
 
 #[derive(Clone, PartialEq)]
@@ -3369,6 +3397,7 @@ struct PanelWin {
     intro_done: bool,
     close_y0: i32,
     close_a0: f32,
+    step_at: Instant, // last ring smoothing step
 }
 
 struct PreviewWin {
@@ -3413,6 +3442,15 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = RefCell::new(None);
+}
+
+/// Rescale per-tick smoothing to the time that really passed, so late or uneven timer ticks
+/// do not change how fast the bars move. `nominal` is the tick length rise/fall were made for.
+fn timed_smoothing(rise: f32, fall: f32, since: &mut Instant, nominal: f32) -> (f32, f32) {
+    let now = Instant::now();
+    let k = (now.duration_since(*since).as_secs_f32() / nominal).clamp(0.25, 4.0);
+    *since = now;
+    (1.0 - (1.0 - rise).powf(k), fall.powf(k))
 }
 
 fn arc_key(t: &Option<Arc<Thumb>>) -> usize {
@@ -3643,7 +3681,12 @@ impl App {
         // bar smoothing only while audio flows or bars are still falling
         if fresh || self.pill.live {
             let tgt = if fresh { target } else { [0.0; NUM_BARS] };
-            let (rise, fall) = (self.pill.rise, self.pill.fall);
+            let gap = self.pill.step_at.elapsed();
+            if self.pill.live && self.pill.tick_ms == self.pill.fast_ms && gap > Duration::from_millis(100) && now - self.pill.stall_logged > 10.0 {
+                self.pill.stall_logged = now;
+                log(&format!("stall: {} ms between visualizer frames", gap.as_millis()));
+            }
+            let (rise, fall) = timed_smoothing(self.pill.rise, self.pill.fall, &mut self.pill.step_at, 1.0 / FRAMERATE as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.pill.display[i];
@@ -4708,7 +4751,7 @@ impl App {
         let was_live = self.panel.live;
         if fresh || was_live {
             let tgt = if fresh { target } else { [0.0; NUM_BARS] };
-            let (rise, fall) = (self.panel.rise, self.panel.fall);
+            let (rise, fall) = timed_smoothing(self.panel.rise, self.panel.fall, &mut self.panel.step_at, 1.0 / DASH_FPS as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.panel.display[i];
@@ -5045,7 +5088,7 @@ impl App {
             self.hide_preview();
             return; // no room above the dashboard on this screen
         }
-        self.drop_preview_thumb();
+        let old_thumb = mem::replace(&mut self.preview.thumb, 0); // unregistered once the new one is shown
         let (mut tw, mut th) = (240.0f32, 135.0f32);
         let mut note = String::new();
         unsafe {
@@ -5085,12 +5128,24 @@ impl App {
         self.preview.surf.upload(&self.preview.cv.pm);
         unsafe {
             SetWindowPos(self.preview.hwnd, HWND_TOPMOST, x, y, wp, hp, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // paint right away so the resized window never shows an unpainted (black) strip
+            let hdc = GetDC(self.preview.hwnd);
+            if !hdc.is_null() {
+                BitBlt(hdc, 0, 0, wp, hp, self.preview.surf.dc, 0, 0, SRCCOPY);
+                ReleaseDC(self.preview.hwnd, hdc);
+            }
             InvalidateRect(self.preview.hwnd, null(), 0);
             UpdateWindow(self.preview.hwnd);
         }
         self.preview.visible = true;
         self.panel.preview_idx = Some(idx);
         self.apply_preview_thumb();
+        if old_thumb != 0 {
+            unsafe {
+                DwmUnregisterThumbnail(old_thumb);
+                DwmFlush();
+            }
+        }
     }
 
     fn apply_preview_thumb(&mut self) {
@@ -5314,6 +5369,8 @@ fn build_app() -> Result<App, String> {
                 // per-tick smoothing, rescaled so FRAMERATE can be lowered without slowing the bars
                 rise: 1.0 - (0.7 * k).powf(pill_r),
                 fall: (0.70 + 0.30 * k).powf(pill_r),
+                step_at: Instant::now(),
+                stall_logged: -1.0e9,
             },
             popup: PopupWin {
                 hwnd: h_pop,
@@ -5406,6 +5463,7 @@ fn build_app() -> Result<App, String> {
                 intro_done: true,
                 close_y0: 0,
                 close_a0: 1.0,
+                step_at: Instant::now(),
             },
             preview: PreviewWin {
                 hwnd: h_prev,
@@ -5451,6 +5509,18 @@ fn main() {
             return;
         }
         SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        // ask Windows not to slow this background process down (EcoQoS); ignored where unsupported
+        let throttle = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &throttle as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+            mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
     }
 
     let app = match build_app() {
