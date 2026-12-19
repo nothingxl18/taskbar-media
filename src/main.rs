@@ -5,7 +5,6 @@
 //   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
 //     -> dashboard (profile, media, calendar, weather, RAM/CPU, workspaces + live previews)
 //   * Ctrl+Alt+D toggles the dashboard too (handy if the line is ever hidden)
-//   * everything is drawn on the CPU (tiny-skia + fontdue): no GPU required
 //
 // Build with `cargo build --release`; debug builds of the CPU renderer are many times slower.
 //
@@ -134,6 +133,363 @@ const WM_APP_OUTSIDE: u32 = WM_APP + 1; // wParam = popup index (0 media popup, 
 const WM_APP_TOP: u32 = WM_APP + 2; // foreground window changed
 const WM_APP_AUDIO: u32 = WM_APP + 5; // audio started after silence: wake the pill's timer
 const HOTKEY_ID: i32 = 1;
+
+// <<PORTABLE-BEGIN settings>>
+// ----------------------------------------------------------------------------
+// SETTINGS (edited live in the dashboard's Settings tab, saved to taskbar_media.ini)
+// ----------------------------------------------------------------------------
+static THEMES: [(&str, Rgba, Rgba); 7] = [
+    ("Windows", [147, 153, 178, 255], [190, 195, 214, 255]), // real colours come from the system accent
+    ("Aurora", [56, 189, 248, 255], [167, 139, 250, 255]),
+    ("Violet", [168, 85, 247, 255], [236, 72, 153, 255]),
+    ("Sunset", [251, 146, 60, 255], [244, 63, 94, 255]),
+    ("Mint", [52, 211, 153, 255], [56, 189, 248, 255]),
+    ("Gold", [250, 204, 21, 255], [251, 113, 133, 255]),
+    ("Mono", [226, 232, 240, 255], [148, 163, 184, 255]),
+];
+
+const NSET: usize = 16;
+const S_THEME: usize = 0;
+const S_RGB: usize = 1;
+const S_RGB_SPEED: usize = 2;
+const S_GAIN: usize = 3;
+const S_SENS: usize = 4;
+const S_SMOOTH: usize = 5;
+const S_PUNCH: usize = 6;
+const S_PILL_STYLE: usize = 7;
+const S_PILL_PEAKS: usize = 8;
+const S_PILL_H: usize = 9;
+const S_PILL_HIDE: usize = 10;
+const S_RING_STYLE: usize = 11;
+const S_RING_BARS: usize = 12;
+const S_RING_GLOW: usize = 13;
+const S_RING_PEAKS: usize = 14;
+const S_RING_LEN: usize = 15;
+const S_KEYS: [&str; NSET] =
+    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length"];
+const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100];
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Slider { min: i32, max: i32, step: i32 },
+    Toggle,
+    Choice(&'static [&'static str]),
+}
+
+struct Ctl {
+    id: usize,
+    label: &'static str,
+    kind: Kind,
+    unit: &'static str,
+}
+
+static CTLS: [Ctl; 15] = [
+    Ctl { id: S_GAIN, label: "Level mode", kind: Kind::Choice(&["Auto", "Absolute", "Balanced"]), unit: "" },
+    Ctl { id: S_SENS, label: "Sensitivity", kind: Kind::Slider { min: 20, max: 100, step: 5 }, unit: "%" },
+    Ctl { id: S_SMOOTH, label: "Smoothness", kind: Kind::Slider { min: 0, max: 95, step: 5 }, unit: "%" },
+    Ctl { id: S_PUNCH, label: "Punch", kind: Kind::Slider { min: 30, max: 100, step: 5 }, unit: "%" },
+    Ctl { id: S_RGB, label: "RGB visualizers", kind: Kind::Toggle, unit: "" },
+    Ctl { id: S_RGB_SPEED, label: "RGB speed", kind: Kind::Slider { min: 1, max: 10, step: 1 }, unit: "" },
+    Ctl { id: S_PILL_STYLE, label: "Bar style", kind: Kind::Choice(&["Bars", "Mirror"]), unit: "" },
+    Ctl { id: S_PILL_PEAKS, label: "Peak caps", kind: Kind::Toggle, unit: "" },
+    Ctl { id: S_PILL_H, label: "Bar height", kind: Kind::Slider { min: 8, max: 22, step: 1 }, unit: " px" },
+    Ctl { id: S_PILL_HIDE, label: "Hide when silent", kind: Kind::Slider { min: 2, max: 30, step: 1 }, unit: " s" },
+    Ctl { id: S_RING_STYLE, label: "Style", kind: Kind::Choice(&["Capsules", "Dots"]), unit: "" },
+    Ctl { id: S_RING_BARS, label: "Bars", kind: Kind::Choice(&["32", "48", "72", "96"]), unit: "" },
+    Ctl { id: S_RING_GLOW, label: "Glow", kind: Kind::Toggle, unit: "" },
+    Ctl { id: S_RING_PEAKS, label: "Peak dots", kind: Kind::Toggle, unit: "" },
+    Ctl { id: S_RING_LEN, label: "Length", kind: Kind::Slider { min: 50, max: 100, step: 5 }, unit: "%" },
+];
+
+#[derive(Clone, PartialEq)]
+struct Settings {
+    v: [i32; NSET],
+}
+
+fn settings_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            return d.join("taskbar_media.ini");
+        }
+    }
+    std::env::temp_dir().join("taskbar_media.ini")
+}
+
+impl Settings {
+    fn new() -> Settings {
+        Settings { v: S_DEFAULT }
+    }
+
+    fn clamp(&mut self) {
+        for c in CTLS.iter() {
+            let v = self.v[c.id];
+            self.v[c.id] = match c.kind {
+                Kind::Slider { min, max, .. } => v.clamp(min, max),
+                Kind::Toggle => v.clamp(0, 1),
+                Kind::Choice(o) => v.clamp(0, o.len() as i32 - 1),
+            };
+        }
+        self.v[S_THEME] = self.v[S_THEME].clamp(0, THEMES.len() as i32 - 1);
+    }
+
+    fn parse(text: &str) -> Settings {
+        let mut s = Settings::new();
+        for line in text.lines() {
+            if let Some((k, val)) = line.split_once('=') {
+                if let (Some(i), Ok(n)) = (S_KEYS.iter().position(|x| *x == k.trim()), val.trim().parse::<i32>()) {
+                    s.v[i] = n;
+                }
+            }
+        }
+        s.clamp();
+        s
+    }
+
+    fn load() -> Settings {
+        match std::fs::read_to_string(settings_path()) {
+            Ok(t) => Settings::parse(&t),
+            Err(_) => Settings::new(),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let mut t = String::new();
+        for i in 0..NSET {
+            t.push_str(&format!("{}={}\n", S_KEYS[i], self.v[i]));
+        }
+        t
+    }
+
+    fn save(&self) {
+        if let Err(e) = std::fs::write(settings_path(), self.to_text()) {
+            log(&format!("could not save settings: {}", e));
+        }
+    }
+}
+
+/// (pill accent, pill accent 2, dashboard accent, dashboard accent 2) for the chosen theme.
+fn theme_colors(s: &Settings, win: Rgba) -> (Rgba, Rgba, Rgba, Rgba) {
+    let th = s.v[S_THEME].clamp(0, THEMES.len() as i32 - 1) as usize;
+    if th == 0 {
+        let d = readable_accent(win);
+        (win, mix(win, P_WHITE, 0.45), d, mix(d, P_WHITE, 0.30))
+    } else {
+        let (_, c1, c2) = THEMES[th];
+        (c1, c2, c1, c2)
+    }
+}
+
+/// Per-tick smoothing factors (rise, fall) for a smoothness percentage at `fps` ticks per second.
+fn smooth_rates(smooth: i32, fps: u32) -> (f32, f32) {
+    let k = smooth as f32 / 100.0;
+    let r = 60.0 / fps.max(1) as f32;
+    (1.0 - (0.7 * k).powf(r), (0.70 + 0.30 * k).powf(r))
+}
+
+// the audio thread reads these (lock-free); the UI thread writes them when a setting changes
+static A_MODE: AtomicU32 = AtomicU32::new(2);
+static A_SENS: AtomicU32 = AtomicU32::new(0x3F8C_CCCD); // 1.1
+static A_GAMMA: AtomicU32 = AtomicU32::new(0x3F0C_CCCD); // 0.55
+
+fn set_audio_params(s: &Settings) {
+    A_MODE.store(s.v[S_GAIN] as u32, Ordering::Relaxed);
+    A_SENS.store((s.v[S_SENS] as f32 / 50.0).to_bits(), Ordering::Relaxed);
+    A_GAMMA.store((s.v[S_PUNCH] as f32 / 100.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Turn per-bar spectrum levels into 0..1 bar heights.
+/// mode 0 = auto gain (bars always fill the height), 1 = absolute (bars follow the real volume),
+/// 2 = balanced (auto-gain shape, scaled by the real volume so quiet music gives small bars).
+fn shape_levels(levels: &[f32; NUM_BARS], frame_max: f32, peak: &mut f32, decay: f32, mode: u32, sens: f32, gamma: f32) -> [f32; NUM_BARS] {
+    let mut target = [0f32; NUM_BARS];
+    if mode == 1 {
+        for i in 0..NUM_BARS {
+            let db = 20.0 * (levels[i] + 1e-9).log10();
+            target[i] = (((db + 65.0) / 50.0).clamp(0.0, 1.0).powf(1.4) * sens).clamp(0.0, 1.0);
+        }
+    } else {
+        // instant attack, time-based release, floored at MIN_PEAK
+        *peak = frame_max.max(*peak * decay).max(MIN_PEAK);
+        let vol = if mode == 2 {
+            let v = ((20.0 * frame_max.log10() + 58.0) / 48.0).clamp(0.0, 1.0);
+            v * v * (3.0 - 2.0 * v)
+        } else {
+            1.0
+        };
+        for i in 0..NUM_BARS {
+            target[i] = ((levels[i] / *peak).powf(gamma) * vol * sens).clamp(0.0, 1.0);
+        }
+    }
+    target
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> Rgba {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let i = h6.floor() as i32;
+    let f = h6 - i as f32;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let (r, g, b) = match i % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, 255]
+}
+
+/// Colours for a visualizer: a two-colour gradient, or a moving rainbow when `rgb` is on.
+#[derive(Clone, Copy)]
+struct VisPaint {
+    c1: Rgba,
+    c2: Rgba,
+    rgb: bool,
+    hue: f32,
+}
+
+impl VisPaint {
+    /// Colour at position `t` (0..1) along the visualizer.
+    fn at(&self, t: f32) -> Rgba {
+        let t = t.clamp(0.0, 1.0);
+        if self.rgb {
+            hsv(self.hue + t * 0.55, 0.78, 1.0)
+        } else {
+            mix(self.c1, self.c2, t)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RingCfg {
+    n: usize,
+    style: i32,
+    glow: bool,
+    peaks: bool,
+    len: f32,
+}
+
+impl RingCfg {
+    fn from(s: &Settings) -> RingCfg {
+        RingCfg {
+            n: [32, 48, 72, 96][s.v[S_RING_BARS].clamp(0, 3) as usize],
+            style: s.v[S_RING_STYLE],
+            glow: s.v[S_RING_GLOW] == 1,
+            peaks: s.v[S_RING_PEAKS] == 1,
+            len: s.v[S_RING_LEN] as f32 / 100.0,
+        }
+    }
+}
+
+// ---- settings tab layout (shared by drawing and mouse hit-testing) ----
+const SET_TOP: f32 = 124.0;
+const SET_ROW: f32 = 28.0;
+const SET_COL_W: f32 = 330.0;
+const SLIDER_LEN: f32 = 140.0;
+const SET_PREVIEW: (f32, f32, f32) = (148.0, 352.0, 100.0); // live ring preview: x, y, size
+
+struct SRow {
+    ctl: Option<usize>, // index into CTLS; None = section title
+    title: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+fn ctl_index(id: usize) -> usize {
+    CTLS.iter().position(|c| c.id == id).unwrap_or(0)
+}
+
+fn settings_rows() -> Vec<SRow> {
+    let sections: [(usize, &'static str, &'static [usize]); 4] = [
+        (0, "SOUND RESPONSE", &[S_GAIN, S_SENS, S_SMOOTH, S_PUNCH]),
+        (0, "COLORS", &[S_RGB, S_RGB_SPEED]),
+        (1, "TASKBAR PILL", &[S_PILL_STYLE, S_PILL_PEAKS, S_PILL_H, S_PILL_HIDE]),
+        (1, "DASHBOARD RING", &[S_RING_STYLE, S_RING_BARS, S_RING_GLOW, S_RING_PEAKS, S_RING_LEN]),
+    ];
+    let mut ys = [SET_TOP; 2];
+    let mut rows = Vec::new();
+    for &(col, title, ids) in sections.iter() {
+        let x = 33.0 + col as f32 * 362.0;
+        rows.push(SRow { ctl: None, title, x, y: ys[col], w: SET_COL_W });
+        ys[col] += 24.0;
+        for &id in ids.iter() {
+            rows.push(SRow { ctl: Some(ctl_index(id)), title: "", x, y: ys[col], w: SET_COL_W });
+            ys[col] += SET_ROW;
+        }
+        ys[col] += 6.0;
+    }
+    rows
+}
+
+/// Clickable area of a control's widget (logical px, dashboard coordinates).
+fn ctl_widget_rect(row: &SRow, kind: Kind) -> (f32, f32, f32, f32) {
+    let x0 = row.x + row.w - 190.0;
+    match kind {
+        Kind::Slider { .. } => (x0 - 8.0, row.y + 2.0, SLIDER_LEN + 16.0, 24.0),
+        Kind::Toggle => (row.x + row.w - 44.0, row.y + 2.0, 44.0, 24.0),
+        Kind::Choice(_) => (x0 + 60.0, row.y + 1.0, 130.0, 26.0),
+    }
+}
+
+/// (x, y, radius) of colour-theme swatch `i`.
+fn swatch_pos(i: usize) -> (f32, f32, f32) {
+    (200.0 + i as f32 * 38.0, 94.0, 12.0)
+}
+
+fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: Rgba) {
+    cv.rrect(17.0, 67.0, 726.0, 396.0, 18.0, D_CARD);
+    f.draw(cv, FontId::MonoB, 13.0, 33.0, 94.0, "Color theme", P_FG, Al::L);
+    let sel = st.v[S_THEME].clamp(0, THEMES.len() as i32 - 1) as usize;
+    for i in 0..THEMES.len() {
+        let (cx, cy, r) = swatch_pos(i);
+        let (c1, c2) = if i == 0 { (win, mix(win, P_WHITE, 0.45)) } else { (THEMES[i].1, THEMES[i].2) };
+        if i == sel {
+            cv.circle_stroke(cx, cy, r + 3.5, 1.8, P_WHITE);
+        }
+        cv.circle(cx, cy, r, c1);
+        cv.circle(cx + r * 0.3, cy + r * 0.3, r * 0.5, c2);
+    }
+    f.draw(cv, FontId::Mono, 12.0, 727.0, 94.0, THEMES[sel].0, acc, Al::R);
+    cv.line(33.0, 116.0, 727.0, 116.0, 1.0, [255, 255, 255, 18]);
+    for row in settings_rows() {
+        let ci = match row.ctl {
+            Some(ci) => ci,
+            None => {
+                f.draw(cv, FontId::MonoB, 11.0, row.x, row.y + 12.0, row.title, acc, Al::L);
+                continue;
+            }
+        };
+        let c = &CTLS[ci];
+        let v = st.v[c.id];
+        let yc = row.y + 14.0;
+        f.draw(cv, FontId::Mono, 12.0, row.x, yc, c.label, P_FG, Al::L);
+        let x0 = row.x + row.w - 190.0;
+        match c.kind {
+            Kind::Slider { min, max, .. } => {
+                let frac = (v - min) as f32 / (max - min) as f32;
+                cv.rrect(x0, yc - 2.0, SLIDER_LEN, 4.0, 2.0, P_TRACK);
+                cv.rrect(x0, yc - 2.0, (SLIDER_LEN * frac).max(4.0), 4.0, 2.0, acc);
+                cv.circle(x0 + SLIDER_LEN * frac, yc, 6.0, P_WHITE);
+                f.draw(cv, FontId::Mono, 11.0, row.x + row.w, yc, &format!("{}{}", v, c.unit), D_DIM, Al::R);
+            }
+            Kind::Toggle => {
+                let on = v == 1;
+                let (tx, ty) = (row.x + row.w - 38.0, yc - 9.0);
+                cv.rrect(tx, ty, 38.0, 18.0, 9.0, if on { acc } else { [255, 255, 255, 34] });
+                cv.circle(tx + if on { 28.0 } else { 10.0 }, yc, 7.0, P_WHITE);
+            }
+            Kind::Choice(opts) => {
+                let bx = x0 + 60.0;
+                cv.rrect(bx, row.y + 3.0, 130.0, 22.0, 8.0, [255, 255, 255, 15]);
+                let name = opts.get(v as usize).copied().unwrap_or("");
+                f.draw(cv, FontId::Mono, 12.0, bx + 65.0, yc, name, P_FG, Al::C);
+            }
+        }
+    }
+    f.draw(cv, FontId::Mono, 10.0, SET_PREVIEW.0 + SET_PREVIEW.2 / 2.0, SET_PREVIEW.1 + SET_PREVIEW.2 + 6.0, "live preview", D_MUTED, Al::C);
+}
+// <<PORTABLE-END>>
 
 // ----------------------------------------------------------------------------
 // LOGGING / ERRORS
@@ -1951,22 +2307,14 @@ impl AudioProc {
             levels[i] = ((sum / cnt) * 0.2 + mx * 0.8) * self.eq[i];
         }
         let frame_max = levels.iter().cloned().fold(0.0f32, f32::max);
-        let gate = if AUTO_GAIN { NOISE_GATE } else { 1e-4 };
+        let mode = A_MODE.load(Ordering::Relaxed);
+        let sens = f32::from_bits(A_SENS.load(Ordering::Relaxed));
+        let gamma = f32::from_bits(A_GAMMA.load(Ordering::Relaxed));
+        let gate = if mode == 1 { 1e-4 } else { NOISE_GATE };
         let mut target = [0f32; NUM_BARS];
         let mut vu = 0.0f32;
         if frame_max >= gate {
-            if AUTO_GAIN {
-                // instant attack, time-based release, floored at MIN_PEAK
-                self.peak = frame_max.max(self.peak * self.decay).max(MIN_PEAK);
-                for i in 0..NUM_BARS {
-                    target[i] = ((levels[i] / self.peak).powf(0.45) * (SENSITIVITY / 50.0)).clamp(0.0, 1.0);
-                }
-            } else {
-                for i in 0..NUM_BARS {
-                    let db = 20.0 * (levels[i] + 1e-9).log10();
-                    target[i] = (((db + 75.0) / 55.0) * (SENSITIVITY / 50.0)).clamp(0.0, 1.0);
-                }
-            }
+            target = shape_levels(&levels, frame_max, &mut self.peak, self.decay, mode, sens, gamma);
             vu = target.iter().sum::<f32>() / NUM_BARS as f32;
         }
         self.publish(target, vu);
@@ -2375,6 +2723,7 @@ struct PillKey {
     text: String,
 }
 
+// <<PORTABLE-BEGIN pill>>
 /// Horizontal position of the visualizer capsule: (x, width).
 fn pill_vis_rect(w: f32, show_vis: bool) -> (f32, f32) {
     let bars_w = NUM_BARS as f32 * BAR_WIDTH + (NUM_BARS as f32 - 1.0) * BAR_GAP;
@@ -2383,8 +2732,8 @@ fn pill_vis_rect(w: f32, show_vis: bool) -> (f32, f32) {
 }
 
 /// Height of each bar in quarter physical pixels: two frames with equal values look the same.
-fn pill_bar_steps(display: &[f32; NUM_BARS], h: f32, s: f32) -> [u16; NUM_BARS] {
-    let max_h = BAR_HEIGHT.min(h - 8.0);
+fn pill_bar_steps(display: &[f32; NUM_BARS], h: f32, s: f32, bar_h: f32) -> [u16; NUM_BARS] {
+    let max_h = bar_h.min(h - 8.0);
     let mut out = [0u16; NUM_BARS];
     for (o, &v) in out.iter_mut().zip(display.iter()) {
         *o = ((v.clamp(0.0, 1.0) * max_h).max(1.5) * s * 4.0).round() as u16;
@@ -2392,10 +2741,10 @@ fn pill_bar_steps(display: &[f32; NUM_BARS], h: f32, s: f32) -> [u16; NUM_BARS] 
     out
 }
 
-/// Physical-pixel rectangle that contains every bar.
-fn pill_bar_area(w: f32, h: f32, s: f32) -> (i32, i32, i32, i32) {
+/// Physical-pixel rectangle that contains every bar and peak cap.
+fn pill_bar_area(w: f32, h: f32, s: f32, bar_h: f32) -> (i32, i32, i32, i32) {
     let (vx, vis_w) = pill_vis_rect(w, true);
-    let max_h = BAR_HEIGHT.min(h - 8.0);
+    let max_h = bar_h.min(h - 8.0);
     let base = (h + max_h) / 2.0;
     (
         (((vx + PAD) * s).floor() as i32 - 1).max(0),
@@ -2405,17 +2754,34 @@ fn pill_bar_area(w: f32, h: f32, s: f32) -> (i32, i32, i32, i32) {
     )
 }
 
-fn draw_pill_bars(cv: &mut Canvas, w: f32, h: f32, steps: &[u16; NUM_BARS], accent: Rgba) {
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_bars(cv: &mut Canvas, w: f32, h: f32, steps: &[u16; NUM_BARS], peaks: &[u16; NUM_BARS], bar_h: f32, mirror: bool, show_peaks: bool, p: &VisPaint) {
     let (vx, _) = pill_vis_rect(w, true);
-    let max_h = BAR_HEIGHT.min(h - 8.0);
+    let max_h = bar_h.min(h - 8.0);
     let base = (h + max_h) / 2.0;
+    let mid = h / 2.0;
     let start = vx + PAD;
     for (i, &q) in steps.iter().enumerate() {
         let bh = q as f32 / (4.0 * cv.s);
         let x = start + i as f32 * (BAR_WIDTH + BAR_GAP);
-        cv.bar(x, base - bh, BAR_WIDTH, bh, 1.0, accent);
+        let col = p.at(i as f32 / (NUM_BARS - 1) as f32);
+        let top = if mirror { mid - bh / 2.0 } else { base - bh };
+        cv.bar(x, top, BAR_WIDTH, bh, 1.0, col);
+        if show_peaks {
+            let ph = peaks[i] as f32 / (4.0 * cv.s);
+            if ph > bh + 2.0 {
+                let cap = mix(col, P_WHITE, 0.55);
+                if mirror {
+                    cv.bar(x, mid - ph / 2.0, BAR_WIDTH, 1.6, 0.8, cap);
+                    cv.bar(x, mid + ph / 2.0 - 1.6, BAR_WIDTH, 1.6, 0.8, cap);
+                } else {
+                    cv.bar(x, base - ph, BAR_WIDTH, 1.6, 0.8, cap);
+                }
+            }
+        }
     }
 }
+// <<PORTABLE-END>>
 
 /// Everything in the pill except the moving bars.
 fn draw_pill_base(cv: &mut Canvas, f: &mut Fonts, v: &PillView) {
@@ -2790,6 +3156,11 @@ struct DashModel {
     prog_hover: bool,
     intro: f32, // seconds since the dashboard (or tab) opened; 99 when finished
     outro: f32, // seconds since closing started; negative when not closing
+    peaks: [f32; NUM_BARS],
+    paint: VisPaint,
+    ring: RingCfg,
+    settings: Settings,
+    win_accent: Rgba,
 }
 
 /// Clickable area of the media progress bar (logical px), taller than the bar itself.
@@ -3034,6 +3405,7 @@ fn ring_rect(tab: usize) -> Option<(f32, f32, f32)> {
             let l = media_layout(true);
             Some((l.art_x, l.art_y, l.art))
         }
+        3 => Some(SET_PREVIEW),
         _ => None,
     }
 }
@@ -3042,30 +3414,76 @@ fn ring_art_diameter(size: f32) -> f32 {
     size * 0.58
 }
 
-fn draw_ring(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, size: f32, levels: &[f32; NUM_BARS], art: Option<&Pixmap>, accent: Rgba) {
+// <<PORTABLE-BEGIN ring>>
+/// Linear interpolation over the spectrum at position `t` (0..NUM_BARS-1).
+fn sample_bars(v: &[f32; NUM_BARS], t: f32) -> f32 {
+    let i0 = (t.floor() as usize).min(NUM_BARS - 1);
+    let i1 = (i0 + 1).min(NUM_BARS - 1);
+    let fr = t - i0 as f32;
+    v[i0] * (1.0 - fr) + v[i1] * fr
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ring(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, size: f32, levels: &[f32; NUM_BARS], peaks: &[f32; NUM_BARS], art: Option<&Pixmap>, p: &VisPaint, rc: &RingCfg) {
     let r_big = size / 2.0;
     let (cx, cy) = (x + r_big, y + r_big);
     let art_r = r_big * 0.58;
     let r_in = art_r + r_big * 0.10;
-    let max_len = r_big - r_in - 2.0;
-    let bw = (size / 32.0).max(2.5);
-    const N: usize = 48;
-    let half = N / 2;
-    for i in 0..N {
-        let idx = if i < half { i } else { N - 1 - i };
-        let t = idx as f32 / (half - 1) as f32 * (NUM_BARS - 1) as f32;
-        let i0 = (t.floor() as usize).min(NUM_BARS - 1);
-        let i1 = (i0 + 1).min(NUM_BARS - 1);
-        let fr = t - i0 as f32;
-        let lv = (levels[i0] * (1.0 - fr) + levels[i1] * fr).clamp(0.0, 1.0).powf(0.7);
-        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / N as f32;
-        let r1 = r_in + 1.5 + lv * max_len;
-        let col = with_alpha(accent, (90.0 + 165.0 * lv) as u8);
+    let n = rc.n.max(8) & !1;
+    let half = n / 2;
+    let pitch = std::f32::consts::TAU * r_in / n as f32;
+    let bw = (pitch * 0.58).max(1.6);
+    // leave room at the tip for the glow and the peak dots, so nothing is drawn outside the ring square
+    let max_len = ((r_big - r_in - 2.5 - bw * 1.5) * rc.len).max(2.0);
+    let mean = (levels.iter().sum::<f32>() / NUM_BARS as f32).clamp(0.0, 1.0);
+
+    // soft ring that swells with the overall level
+    let rp = art_r + (r_in - art_r) * (0.3 + 0.45 * mean);
+    cv.circle_stroke(cx, cy, rp, 1.0 + 1.6 * mean, with_alpha(p.at(0.5), (28.0 + 150.0 * mean) as u8));
+
+    let dot_pitch = (bw * 1.6).max(3.0);
+    for i in 0..n {
+        // mirrored left/right, colour runs from the top of the ring to the bottom
+        let idx = if i < half { i } else { n - 1 - i };
+        let ct = idx as f32 / (half - 1) as f32;
+        let t = ct * (NUM_BARS - 1) as f32;
+        let lv = sample_bars(levels, t).clamp(0.0, 1.0).powf(0.7);
+        let pk = sample_bars(peaks, t).clamp(0.0, 1.0).powf(0.7);
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
         let (sin, cos) = a.sin_cos();
-        cv.capsule(cx + cos * r_in, cy + sin * r_in, cx + cos * r1, cy + sin * r1, bw, col);
+        if rc.style == 1 {
+            // stacks of dots: lit up to the level, faint ghosts above
+            let segs = ((max_len / dot_pitch).floor() as usize + 1).max(2);
+            let lit = (lv * segs as f32).ceil() as usize;
+            let pk_i = (pk * segs as f32).ceil() as usize;
+            for g in 0..segs {
+                let r = r_in + 1.5 + g as f32 * dot_pitch;
+                let col = if g < lit {
+                    with_alpha(p.at(ct * 0.5 + g as f32 / segs as f32 * 0.5), 235)
+                } else if rc.peaks && g + 1 == pk_i && pk_i > lit {
+                    [255, 255, 255, 220]
+                } else {
+                    [255, 255, 255, 14]
+                };
+                let (dx, dy) = (cx + cos * r, cy + sin * r);
+                cv.capsule(dx, dy, dx, dy, bw * 0.9, col);
+            }
+        } else {
+            let r1 = r_in + 1.5 + lv * max_len;
+            let col = with_alpha(p.at(ct), (110.0 + 145.0 * lv) as u8);
+            if rc.glow && lv > 0.04 {
+                cv.capsule(cx + cos * r_in, cy + sin * r_in, cx + cos * r1, cy + sin * r1, bw * 2.2, with_alpha(col, (lv * 52.0) as u8));
+            }
+            cv.capsule(cx + cos * r_in, cy + sin * r_in, cx + cos * r1, cy + sin * r1, bw, col);
+            if rc.peaks && pk > lv + 0.03 {
+                let rp = r_in + 1.5 + pk * max_len + bw * 0.9;
+                let (dx, dy) = (cx + cos * rp, cy + sin * rp);
+                cv.capsule(dx, dy, dx, dy, bw * 0.8, with_alpha(mix(col, P_WHITE, 0.55), 230));
+            }
+        }
     }
     match art {
-        Some(p) => cv.blit(p, cx - art_r, cy - art_r),
+        Some(pm) => cv.blit(pm, cx - art_r, cy - art_r),
         None => {
             cv.circle(cx, cy, art_r, [27, 39, 64, 255]);
             f.draw(cv, FontId::Icons, art_r * 0.8, cx, cy, "\u{E8D6}", [75, 90, 117, 255], Al::C);
@@ -3073,6 +3491,16 @@ fn draw_ring(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, size: f32, levels: 
     }
     cv.circle_stroke(cx, cy, art_r, 1.5, [255, 255, 255, 45]);
 }
+
+/// Album art for the ring on a tab (the settings preview has none and shows a placeholder).
+fn ring_art<'a>(tab: usize, small: Option<&'a Pixmap>, big: Option<&'a Pixmap>) -> Option<&'a Pixmap> {
+    match tab {
+        0 => small,
+        1 => big,
+        _ => None,
+    }
+}
+// <<PORTABLE-END>>
 
 fn draw_workspaces(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
     f.draw(cv, FontId::Mono, 12.0, 17.0, 75.0, "Open windows - hold the cursor on one to preview it, click to switch", D_DIM, Al::L);
@@ -3137,6 +3565,7 @@ fn draw_widget(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets, id
         (0, 3) => draw_weather(cv, f, m),
         (0, 4) => gauge(cv, f, 523.0, 353.0, 105.0, 110.0, m.ram.0 / 100.0, &format!("{:.0}%", m.ram.0), "RAM", &format!("{:.1} / {:.1} GB", m.ram.1, m.ram.2), acc),
         (0, 5) => gauge(cv, f, 638.0, 353.0, 105.0, 110.0, m.cpu / 100.0, &format!("{:.0}%", m.cpu), "CPU", &format!("{} threads", m.threads), acc),
+        (3, _) => draw_settings(cv, f, &m.settings, m.accent, m.win_accent),
         (1, _) => draw_media_static(cv, f, m, true),
         _ => draw_workspaces(cv, f, m, a),
     }
@@ -3150,8 +3579,8 @@ fn draw_panel_base(cv: &mut Canvas, f: &mut Fonts, m: &DashModel) {
     cv.rrect(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0, D_BG);
     cv.rrect_stroke(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0, 1.0, D_BORDER);
 
-    let cw = (PANEL_W - 2.0) / 3.0;
-    let tabs = [("\u{E80F}", "Dashboard"), ("\u{E8D6}", "Media"), ("\u{E7C4}", "Workspaces")];
+    let cw = (PANEL_W - 2.0) / 4.0;
+    let tabs = [("\u{E80F}", "Dashboard"), ("\u{E8D6}", "Media"), ("\u{E7C4}", "Workspaces"), ("\u{E713}", "Settings")];
     cv.line(17.0, TABS_BOTTOM, PANEL_W - 17.0, TABS_BOTTOM, 1.0, [255, 255, 255, 22]);
     for (i, (g, t)) in tabs.iter().enumerate() {
         let cx = 1.0 + cw * i as f32 + cw / 2.0;
@@ -3209,10 +3638,11 @@ fn build_panel_layers(s: f32, w: i32, h: i32, f: &mut Fonts, m: &DashModel, a: &
 }
 
 /// The visualizer ring of the visible media card (drawn on top of a clean background).
-fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, tab: usize, anim: Option<(f32, f32)>, levels: &[f32; NUM_BARS], art: Option<&Pixmap>, accent: Rgba) {
+#[allow(clippy::too_many_arguments)]
+fn draw_dash_ring(cv: &mut Canvas, f: &mut Fonts, tab: usize, anim: Option<(f32, f32)>, levels: &[f32; NUM_BARS], peaks: &[f32; NUM_BARS], art: Option<&Pixmap>, paint: &VisPaint, rc: &RingCfg) {
     if let (Some((x, y, size)), Some((dy, al))) = (ring_rect(tab), anim) {
         cv.set_anim(dy, al);
-        draw_ring(cv, f, x, y, size, levels, art, accent);
+        draw_ring(cv, f, x, y, size, levels, peaks, art, paint, rc);
         cv.reset_anim();
     }
 }
@@ -3280,6 +3710,9 @@ struct PillWin {
     fall: f32,
     step_at: Instant,  // last bar smoothing step
     stall_logged: f64, // rate limit for the stall log
+    peaks: [f32; NUM_BARS],
+    peak_steps: [u16; NUM_BARS],
+    hue_q: u16,
 }
 
 #[derive(Clone, PartialEq)]
@@ -3368,6 +3801,8 @@ struct PanelWin {
     tracking: bool,
     fg_at_open: HWND,
     display: [f32; NUM_BARS],
+    peaks: [f32; NUM_BARS],
+    drag_ctl: Option<usize>, // settings slider being dragged
     live: bool,
     frame_ms: u32,
     rise: f32,
@@ -3375,7 +3810,7 @@ struct PanelWin {
     snapshot: Option<Pixmap>,
     layers: Option<PanelLayers>,
     last_timeline: (f64, f64), // media (position, duration) at the last full redraw
-    ring_sig: Option<[u16; NUM_BARS]>,
+    ring_sig: Option<([u16; NUM_BARS], [u16; NUM_BARS], u16)>,
     avatar_pm: Option<Pixmap>,
     avatar_loaded: bool,
     art_small: Option<Pixmap>,
@@ -3417,7 +3852,11 @@ struct App {
     scr_w: i32,
     scr_h: i32,
     accent: Rgba,
+    accent2: Rgba,
     dash_accent: Rgba,
+    dash_accent2: Rgba,
+    win_accent: Rgba,
+    settings: Settings,
     fonts: Fonts,
     logo: Logo,
     media: MediaHandle,
@@ -3446,11 +3885,12 @@ thread_local! {
 
 /// Rescale per-tick smoothing to the time that really passed, so late or uneven timer ticks
 /// do not change how fast the bars move. `nominal` is the tick length rise/fall were made for.
-fn timed_smoothing(rise: f32, fall: f32, since: &mut Instant, nominal: f32) -> (f32, f32) {
+fn timed_smoothing(rise: f32, fall: f32, since: &mut Instant, nominal: f32) -> (f32, f32, f32) {
     let now = Instant::now();
-    let k = (now.duration_since(*since).as_secs_f32() / nominal).clamp(0.25, 4.0);
+    let dt = now.duration_since(*since).as_secs_f32();
+    let k = (dt / nominal).clamp(0.25, 4.0);
     *since = now;
-    (1.0 - (1.0 - rise).powf(k), fall.powf(k))
+    (1.0 - (1.0 - rise).powf(k), fall.powf(k), dt.min(0.25))
 }
 
 fn arc_key(t: &Option<Arc<Thumb>>) -> usize {
@@ -3574,16 +4014,20 @@ impl App {
         let (w, h) = (self.pill.w_cur, self.pill.pill_h);
         let expanded = self.pill.bars_visible || self.pill.peeking;
         let show_vis = self.pill.paint_vis && (expanded || w > 26.0);
-        let steps = if show_vis { pill_bar_steps(&self.pill.display, h, s) } else { [0; NUM_BARS] };
+        let bar_h = self.settings.v[S_PILL_H] as f32;
+        let peaks_on = self.settings.v[S_PILL_PEAKS] == 1;
+        let steps = if show_vis { pill_bar_steps(&self.pill.display, h, s, bar_h) } else { [0; NUM_BARS] };
+        let psteps = if show_vis && peaks_on { pill_bar_steps(&self.pill.peaks, h, s, bar_h) } else { [0; NUM_BARS] };
+        let hue_q = if show_vis && self.settings.v[S_RGB] == 1 { (self.vis_hue() * 256.0) as u16 } else { 0 };
         let same_base = self.pill.base_key.as_ref().map_or(false, |k| {
             k.w == w.to_bits() && k.h == h.to_bits() && k.expanded == expanded && k.show_vis == self.pill.paint_vis && k.text == self.pill.paint_text
         });
-        if same_base && steps == self.pill.bar_steps {
+        if same_base && steps == self.pill.bar_steps && psteps == self.pill.peak_steps && hue_q == self.pill.hue_q {
             return; // nothing visible changed
         }
         if same_base {
             // only the bars moved: restore, redraw and upload just that small rectangle
-            let (x0, y0, x1, y1) = pill_bar_area(w, h, s);
+            let (x0, y0, x1, y1) = pill_bar_area(w, h, s, bar_h);
             copy_region(&mut self.pill.cv.pm, &self.pill.base, x0, y0, x1, y1);
         } else {
             let view = PillView { w, h, expanded, text: &self.pill.paint_text, show_vis: self.pill.paint_vis };
@@ -3592,11 +4036,14 @@ impl App {
             self.pill.base_key = Some(PillKey { w: w.to_bits(), h: h.to_bits(), expanded, show_vis: self.pill.paint_vis, text: self.pill.paint_text.clone() });
         }
         self.pill.bar_steps = steps;
+        self.pill.peak_steps = psteps;
+        self.pill.hue_q = hue_q;
         if show_vis {
-            draw_pill_bars(&mut self.pill.cv, w, h, &steps, self.accent);
+            let paint = self.pill_vis_paint();
+            draw_pill_bars(&mut self.pill.cv, w, h, &steps, &psteps, bar_h, self.settings.v[S_PILL_STYLE] == 1, peaks_on, &paint);
         }
         let dirty = if same_base {
-            pill_bar_area(w, h, s)
+            pill_bar_area(w, h, s, bar_h)
         } else {
             let (wp, hp) = self.pill_size_phys();
             (0, 0, wp, hp)
@@ -3686,24 +4133,25 @@ impl App {
                 self.pill.stall_logged = now;
                 log(&format!("stall: {} ms between visualizer frames", gap.as_millis()));
             }
-            let (rise, fall) = timed_smoothing(self.pill.rise, self.pill.fall, &mut self.pill.step_at, 1.0 / FRAMERATE as f32);
+            let (rise, fall, dt) = timed_smoothing(self.pill.rise, self.pill.fall, &mut self.pill.step_at, 1.0 / FRAMERATE as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.pill.display[i];
                 let nd = if tgt[i] > d { d + (tgt[i] - d) * rise } else { d * fall };
                 self.pill.display[i] = nd;
-                if nd > mx {
-                    mx = nd;
-                }
+                let pk = self.pill.peaks[i];
+                self.pill.peaks[i] = if nd >= pk { nd } else { (pk - dt * 0.9).max(nd) };
+                mx = mx.max(nd).max(self.pill.peaks[i]);
             }
             // a stream that only delivers silence must not keep the animation running
             self.pill.live = mx > 0.003 || (fresh && target.iter().any(|&v| v > 0.0));
             if !self.pill.live {
                 self.pill.display = [0.0; NUM_BARS];
+                self.pill.peaks = [0.0; NUM_BARS];
             }
         }
 
-        let bars_vis = (now - self.pill.last_active) < HIDE_IDLE_AFTER;
+        let bars_vis = (now - self.pill.last_active) < self.settings.v[S_PILL_HIDE] as f64;
 
         if now - self.pill.st_t > 0.1 {
             self.pill.st = self.media.state();
@@ -4424,6 +4872,11 @@ impl App {
             prog_hover: self.panel.prog_hover,
             intro: if self.panel.intro_done { 99.0 } else { self.panel.opened_at.elapsed().as_secs_f32() },
             outro: if self.panel.state == PState::Closing { self.panel.t0.elapsed().as_secs_f32() } else { -1.0 },
+            peaks: self.panel.peaks,
+            paint: self.dash_vis_paint(),
+            ring: self.ring_cfg(),
+            settings: self.settings.clone(),
+            win_accent: self.win_accent,
         }
     }
 
@@ -4447,9 +4900,9 @@ impl App {
                     Some(snap) => snap.data_mut().copy_from_slice(self.panel.cv.pm.data()),
                     None => self.panel.snapshot = Some(self.panel.cv.pm.clone()),
                 }
-                let art = if m.tab == 0 { assets.art_small } else { assets.art_big };
+                let art = ring_art(m.tab, assets.art_small, assets.art_big);
                 let anim = widget_anim(m.intro, m.outro, 1);
-                draw_dash_ring(&mut self.panel.cv, &mut self.fonts, m.tab, anim, &m.display, art, m.accent);
+                draw_dash_ring(&mut self.panel.cv, &mut self.fonts, m.tab, anim, &m.display, &m.peaks, art, &m.paint, &m.ring);
             } else {
                 self.panel.snapshot = None;
             }
@@ -4484,9 +4937,10 @@ impl App {
             }
         }
         draw_panel_handle(&mut self.panel.cv, self.dash_accent);
-        let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
+        let art = ring_art(tab, self.panel.art_small.as_ref(), self.panel.art_big.as_ref());
         let anim = widget_anim(intro, outro, 1);
-        draw_dash_ring(&mut self.panel.cv, &mut self.fonts, tab, anim, &self.panel.display, art, self.dash_accent);
+        let (paint, rc) = (self.dash_vis_paint(), self.ring_cfg());
+        draw_dash_ring(&mut self.panel.cv, &mut self.fonts, tab, anim, &self.panel.display, &self.panel.peaks, art, &paint, &rc);
         self.panel.surf.upload(&self.panel.cv.pm);
     }
 
@@ -4536,6 +4990,7 @@ impl App {
         self.panel.win_hover = None;
         self.panel.btn_hover = 0;
         self.panel.display = [0.0; NUM_BARS];
+        self.panel.peaks = [0.0; NUM_BARS];
         self.panel.live = false;
         self.panel_sync_art();
         weather_refresh(&self.weather);
@@ -4604,6 +5059,7 @@ impl App {
         self.panel.win_hover = None;
         self.panel.pending = None;
         self.panel.seek_drag = false;
+        self.panel.drag_ctl = None;
         self.panel.prog_hover = false;
         self.panel.snapshot = None;
         self.panel.layers = None;
@@ -4751,32 +5207,34 @@ impl App {
         let was_live = self.panel.live;
         if fresh || was_live {
             let tgt = if fresh { target } else { [0.0; NUM_BARS] };
-            let (rise, fall) = timed_smoothing(self.panel.rise, self.panel.fall, &mut self.panel.step_at, 1.0 / DASH_FPS as f32);
+            let (rise, fall, dt) = timed_smoothing(self.panel.rise, self.panel.fall, &mut self.panel.step_at, 1.0 / DASH_FPS as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.panel.display[i];
                 let nd = if tgt[i] > d { d + (tgt[i] - d) * rise } else { d * fall };
                 self.panel.display[i] = nd;
-                if nd > mx {
-                    mx = nd;
-                }
+                let pk = self.panel.peaks[i];
+                self.panel.peaks[i] = if nd >= pk { nd } else { (pk - dt * 0.9).max(nd) };
+                mx = mx.max(nd).max(self.panel.peaks[i]);
             }
             self.panel.live = mx > 0.003 || (fresh && target.iter().any(|&v| v > 0.0));
             if !self.panel.live {
                 self.panel.display = [0.0; NUM_BARS];
+                self.panel.peaks = [0.0; NUM_BARS];
             }
             let tab = self.panel.tab;
             if let Some((x, y, size)) = ring_rect(tab).filter(|_| self.panel.state == PState::Open && self.panel.intro_done) {
                 let s = self.s;
-                let steps = ring_steps(&self.panel.display, size * s);
+                let hue_q = if self.settings.v[S_RGB] == 1 { (self.vis_hue() * 256.0) as u16 } else { 0 };
+                let steps = (ring_steps(&self.panel.display, size * s), ring_steps(&self.panel.peaks, size * s), hue_q);
                 if self.panel.ring_sig != Some(steps) {
                     let (x0, y0) = (((x * s) as i32) - 2, ((y * s) as i32) - 2);
                     let (x1, y1) = ((((x + size) * s) as i32) + 2, (((y + size) * s) as i32) + 2);
-                    let accent = self.dash_accent;
+                    let (paint, rc) = (self.dash_vis_paint(), self.ring_cfg());
                     if let Some(snap) = self.panel.snapshot.as_ref() {
                         copy_region(&mut self.panel.cv.pm, snap, x0, y0, x1, y1);
-                        let art = if tab == 0 { self.panel.art_small.as_ref() } else { self.panel.art_big.as_ref() };
-                        draw_ring(&mut self.panel.cv, &mut self.fonts, x, y, size, &self.panel.display, art, accent);
+                        let art = ring_art(tab, self.panel.art_small.as_ref(), self.panel.art_big.as_ref());
+                        draw_ring(&mut self.panel.cv, &mut self.fonts, x, y, size, &self.panel.display, &self.panel.peaks, art, &paint, &rc);
                         self.panel.surf.upload_rect(&self.panel.cv.pm, x0, y0, x1, y1);
                         let (wx, wy, a) = self.panel.cur;
                         self.panel.surf.present_dirty(self.panel.hwnd, wx, wy, self.panel.surf.w, self.panel.surf.h, a, (x0, y0, x1, y1));
@@ -4816,7 +5274,7 @@ impl App {
         self.panel.pending = None;
         self.hide_preview();
         unsafe {
-            if tab <= 1 {
+            if tab != 2 {
                 self.panel.frame_ms = 1000 / DASH_FPS;
                 SetTimer(self.panel.hwnd, ID_FRAME, self.panel.frame_ms, None);
             } else {
@@ -4862,7 +5320,7 @@ impl App {
         if y >= PANEL_H - 23.0 {
             self.panel.drag_y0 = Some(y); // handle bar: click or drag down to close
         } else if y < TABS_BOTTOM {
-            let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 3.0)) as i32).clamp(0, 2) as usize;
+            let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 4.0)) as i32).clamp(0, 3) as usize;
             self.set_tab(tab);
         } else if self.panel.tab <= 1 {
             let pr = dash_prog_rect(self.panel.tab == 1);
@@ -4894,6 +5352,8 @@ impl App {
                 self.render_panel_full();
                 self.panel_present();
             }
+        } else if self.panel.tab == 3 {
+            self.settings_down(x, y);
         } else if let Some(i) = self.hit_tile(x, y) {
             let hw = self.panel.wins[i].hwnd;
             self.finish_hide_panel();
@@ -4902,6 +5362,10 @@ impl App {
     }
 
     fn panel_move(&mut self, x: f32, y: f32) {
+        if let Some(ci) = self.panel.drag_ctl {
+            self.slider_to(ci, x);
+            return;
+        }
         if self.panel.seek_drag {
             let pr = dash_prog_rect(self.panel.tab == 1);
             let f = ((x - pr.0) / pr.2).clamp(0.0, 1.0);
@@ -4936,6 +5400,7 @@ impl App {
                     self.panel_present();
                 }
             }
+            3 => {}
             _ => {
                 let hi = self.hit_tile(x, y);
                 if hi != self.panel.win_hover {
@@ -4949,6 +5414,10 @@ impl App {
     }
 
     fn panel_up(&mut self) {
+        if self.panel.drag_ctl.take().is_some() {
+            self.settings.save();
+            return;
+        }
         if self.panel.seek_drag {
             self.panel.seek_drag = false;
             let st = self.media.state();
@@ -5240,6 +5709,113 @@ impl App {
     }
 }
 
+// ============================================================================
+// SETTINGS (live changes from the dashboard's Settings tab)
+// ============================================================================
+impl App {
+    /// Rainbow phase 0..1 (moves with time; the speed is a setting).
+    fn vis_hue(&self) -> f32 {
+        ((now_s() * 0.03 * self.settings.v[S_RGB_SPEED] as f64) % 1.0) as f32
+    }
+
+    fn pill_vis_paint(&self) -> VisPaint {
+        VisPaint { c1: self.accent, c2: self.accent2, rgb: self.settings.v[S_RGB] == 1, hue: self.vis_hue() }
+    }
+
+    fn dash_vis_paint(&self) -> VisPaint {
+        VisPaint { c1: self.dash_accent, c2: self.dash_accent2, rgb: self.settings.v[S_RGB] == 1, hue: self.vis_hue() }
+    }
+
+    fn ring_cfg(&self) -> RingCfg {
+        RingCfg::from(&self.settings)
+    }
+
+    /// Change one setting and refresh everything that shows it. `save` writes the ini file.
+    fn set_setting(&mut self, id: usize, v: i32, save: bool) {
+        if self.settings.v[id] == v {
+            return;
+        }
+        self.settings.v[id] = v;
+        self.settings.clamp();
+        set_audio_params(&self.settings);
+        let (a1, a2, d1, d2) = theme_colors(&self.settings, self.win_accent);
+        self.accent = a1;
+        self.accent2 = a2;
+        self.dash_accent = d1;
+        self.dash_accent2 = d2;
+        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], FRAMERATE);
+        self.pill.rise = r;
+        self.pill.fall = f;
+        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], DASH_FPS);
+        self.panel.rise = r;
+        self.panel.fall = f;
+        self.pill.base_key = None; // force a full pill repaint
+        self.pill_paint();
+        if self.popup.visible {
+            self.popup_draw(true);
+        }
+        if self.dock.visible {
+            self.render_dock();
+        }
+        if self.panel.visible {
+            self.panel.ring_sig = None;
+            self.render_panel_full();
+            self.panel_present();
+        }
+        if save {
+            self.settings.save();
+        }
+    }
+
+    fn slider_to(&mut self, ci: usize, x: f32) {
+        let c = &CTLS[ci];
+        if let Kind::Slider { min, max, step } = c.kind {
+            if let Some(row) = settings_rows().into_iter().find(|r| r.ctl == Some(ci)) {
+                let x0 = row.x + row.w - 190.0;
+                let frac = ((x - x0) / SLIDER_LEN).clamp(0.0, 1.0);
+                let raw = min as f32 + (max - min) as f32 * frac;
+                let v = ((((raw - min as f32) / step as f32).round() as i32) * step + min).clamp(min, max);
+                self.set_setting(c.id, v, false);
+            }
+        }
+    }
+
+    fn settings_down(&mut self, x: f32, y: f32) {
+        for i in 0..THEMES.len() {
+            let (cx, cy, r) = swatch_pos(i);
+            if (x - cx).hypot(y - cy) <= r + 4.0 {
+                self.set_setting(S_THEME, i as i32, true);
+                return;
+            }
+        }
+        for row in settings_rows() {
+            let ci = match row.ctl {
+                Some(ci) => ci,
+                None => continue,
+            };
+            let c = &CTLS[ci];
+            if !in_rect(ctl_widget_rect(&row, c.kind), x, y) {
+                continue;
+            }
+            match c.kind {
+                Kind::Slider { .. } => {
+                    self.panel.drag_ctl = Some(ci);
+                    self.slider_to(ci, x);
+                }
+                Kind::Toggle => {
+                    let v = 1 - self.settings.v[c.id];
+                    self.set_setting(c.id, v, true);
+                }
+                Kind::Choice(opts) => {
+                    let v = (self.settings.v[c.id] + 1) % opts.len() as i32;
+                    self.set_setting(c.id, v, true);
+                }
+            }
+            return;
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return MA_NOACTIVATE as LRESULT;
@@ -5305,9 +5881,11 @@ fn build_app() -> Result<App, String> {
             }
         }
 
-        let accent = windows_accent();
-        let dash_accent = readable_accent(accent);
-        let k = SMOOTHNESS / 100.0;
+        let settings = Settings::load();
+        set_audio_params(&settings);
+        let win_accent = windows_accent();
+        let (accent, accent2, dash_accent, dash_accent2) = theme_colors(&settings, win_accent);
+        let k = settings.v[S_SMOOTH] as f32 / 100.0;
         let r = 60.0 / DASH_FPS.max(1) as f32;
         let pill_r = 60.0 / FRAMERATE.max(1) as f32;
         let long_ago = now_s() - 1.0e9;
@@ -5322,7 +5900,11 @@ fn build_app() -> Result<App, String> {
             scr_w,
             scr_h,
             accent,
+            accent2,
             dash_accent,
+            dash_accent2,
+            win_accent,
+            settings,
             fonts,
             logo,
             media: spawn_media(),
@@ -5371,6 +5953,9 @@ fn build_app() -> Result<App, String> {
                 fall: (0.70 + 0.30 * k).powf(pill_r),
                 step_at: Instant::now(),
                 stall_logged: -1.0e9,
+                peaks: [0.0; NUM_BARS],
+                peak_steps: [0; NUM_BARS],
+                hue_q: 0,
             },
             popup: PopupWin {
                 hwnd: h_pop,
@@ -5434,6 +6019,8 @@ fn build_app() -> Result<App, String> {
                 tracking: false,
                 fg_at_open: null_mut(),
                 display: [0.0; NUM_BARS],
+                peaks: [0.0; NUM_BARS],
+                drag_ctl: None,
                 live: false,
                 frame_ms: 1000 / DASH_FPS.max(1),
                 rise: 1.0 - (0.7 * k).powf(r),
