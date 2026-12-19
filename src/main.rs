@@ -5,6 +5,7 @@
 //   * hold the cursor on the thin line at the bottom edge for 0.6 s (or click it)
 //     -> dashboard (profile, media, calendar, weather, RAM/CPU, workspaces + live previews)
 //   * Ctrl+Alt+D toggles the dashboard too (handy if the line is ever hidden)
+//   * everything is drawn on the CPU (tiny-skia + fontdue): no GPU required
 //
 // Build with `cargo build --release`; debug builds of the CPU renderer are many times slower.
 //
@@ -79,7 +80,8 @@ const POPUP_TICK_MS: u32 = 100;
 const MEDIA_POLL_ACTIVE: f64 = 1.0;
 const MEDIA_POLL_IDLE: f64 = 2.0;
 const DEVICE_CHECK_SECONDS: f64 = 4.0;
-const BLOCK: usize = 2048;
+const BLOCK: usize = 4096; // FFT size: long enough to resolve bass
+const HOP: usize = 1024; // a new spectrum every HOP samples
 const SILENCE: f32 = 1e-6; // blocks quieter than this skip the FFT entirely
 
 /// Logo shown whenever the current track has no artwork (the file sits next to main.rs).
@@ -148,7 +150,7 @@ static THEMES: [(&str, Rgba, Rgba); 7] = [
     ("Mono", [226, 232, 240, 255], [148, 163, 184, 255]),
 ];
 
-const NSET: usize = 16;
+const NSET: usize = 17;
 const S_THEME: usize = 0;
 const S_RGB: usize = 1;
 const S_RGB_SPEED: usize = 2;
@@ -165,9 +167,10 @@ const S_RING_BARS: usize = 12;
 const S_RING_GLOW: usize = 13;
 const S_RING_PEAKS: usize = 14;
 const S_RING_LEN: usize = 15;
+const S_TILT: usize = 16;
 const S_KEYS: [&str; NSET] =
-    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length"];
-const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100];
+    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length", "tilt"];
+const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100, 50];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -183,10 +186,11 @@ struct Ctl {
     unit: &'static str,
 }
 
-static CTLS: [Ctl; 15] = [
+static CTLS: [Ctl; 16] = [
     Ctl { id: S_GAIN, label: "Level mode", kind: Kind::Choice(&["Auto", "Absolute", "Balanced"]), unit: "" },
     Ctl { id: S_SENS, label: "Sensitivity", kind: Kind::Slider { min: 20, max: 100, step: 5 }, unit: "%" },
     Ctl { id: S_SMOOTH, label: "Smoothness", kind: Kind::Slider { min: 0, max: 95, step: 5 }, unit: "%" },
+    Ctl { id: S_TILT, label: "Bass / treble", kind: Kind::Slider { min: 0, max: 100, step: 5 }, unit: "" },
     Ctl { id: S_PUNCH, label: "Punch", kind: Kind::Slider { min: 30, max: 100, step: 5 }, unit: "%" },
     Ctl { id: S_RGB, label: "RGB visualizers", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_RGB_SPEED, label: "RGB speed", kind: Kind::Slider { min: 1, max: 10, step: 1 }, unit: "" },
@@ -290,35 +294,90 @@ fn smooth_rates(smooth: i32, fps: u32) -> (f32, f32) {
 static A_MODE: AtomicU32 = AtomicU32::new(2);
 static A_SENS: AtomicU32 = AtomicU32::new(0x3F8C_CCCD); // 1.1
 static A_GAMMA: AtomicU32 = AtomicU32::new(0x3F0C_CCCD); // 0.55
+static A_TILT: AtomicU32 = AtomicU32::new(50);
 
 fn set_audio_params(s: &Settings) {
     A_MODE.store(s.v[S_GAIN] as u32, Ordering::Relaxed);
     A_SENS.store((s.v[S_SENS] as f32 / 50.0).to_bits(), Ordering::Relaxed);
     A_GAMMA.store((s.v[S_PUNCH] as f32 / 100.0).to_bits(), Ordering::Relaxed);
+    A_TILT.store(s.v[S_TILT] as u32, Ordering::Relaxed);
 }
 
-/// Turn per-bar spectrum levels into 0..1 bar heights.
-/// mode 0 = auto gain (bars always fill the height), 1 = absolute (bars follow the real volume),
-/// 2 = balanced (auto-gain shape, scaled by the real volume so quiet music gives small bars).
-fn shape_levels(levels: &[f32; NUM_BARS], frame_max: f32, peak: &mut f32, decay: f32, mode: u32, sens: f32, gamma: f32) -> [f32; NUM_BARS] {
+const BAND_LO: f32 = 40.0; // lowest frequency shown (bass)
+const BAND_HI: f32 = 14000.0; // highest frequency shown
+const ABS_REF: f32 = 0.1; // band level that fills a bar in Absolute mode
+const BASE_EQ: [f32; NUM_BARS] = [1.0, 1.0, 1.05, 1.1, 1.2, 1.3, 1.5, 1.7, 2.0, 2.4, 2.9, 3.5];
+
+/// FFT bin ranges for each bar, log-spaced from bass (40 Hz) up to treble (14 kHz).
+fn band_ranges(rate: f32) -> Vec<(usize, usize)> {
+    let top = BAND_HI.min(rate / 2.0 - 1.0);
+    let bin_hz = rate / BLOCK as f32;
+    let nb = BLOCK / 2 + 1;
+    let edge = |i: usize| BAND_LO * (top / BAND_LO).powf(i as f32 / NUM_BARS as f32);
+    let mut ranges = Vec::with_capacity(NUM_BARS);
+    let mut last_hi = 1usize;
+    for i in 0..NUM_BARS {
+        let lo = ((edge(i) / bin_hz).round() as usize).max(last_hi).min(nb - 1);
+        let hi = ((edge(i + 1) / bin_hz).round() as usize).max(lo + 1).min(nb);
+        ranges.push((lo, hi));
+        last_hi = hi;
+    }
+    ranges
+}
+
+/// Per-bar gain: a gentle built-in tilt plus the user's bass/treble slider (0..100, 50 = neutral).
+fn band_eq(tilt: i32) -> [f32; NUM_BARS] {
+    let t = (tilt as f32 - 50.0) / 50.0;
+    let mut eq = BASE_EQ;
+    for (i, e) in eq.iter_mut().enumerate() {
+        let pos = i as f32 / (NUM_BARS - 1) as f32 - 0.5;
+        *e *= 2.0f32.powf(t * pos * 3.0);
+    }
+    eq
+}
+
+/// Band amplitude per bar from an FFT spectrum (energy of all bins in the bar's range).
+fn band_levels(spec: &[rustfft::num_complex::Complex<f32>], norm: f32, ranges: &[(usize, usize)], eq: &[f32; NUM_BARS]) -> [f32; NUM_BARS] {
+    let mut levels = [0f32; NUM_BARS];
+    for (i, &(lo, hi)) in ranges.iter().enumerate().take(NUM_BARS) {
+        let hi = hi.min(spec.len());
+        let lo = lo.min(hi.saturating_sub(1));
+        let mut e = 0.0f32;
+        for k in lo..hi {
+            e += spec[k].norm_sqr();
+        }
+        levels[i] = e.sqrt() / norm * eq[i];
+    }
+    levels
+}
+
+/// Turn per-bar levels into 0..1 bar heights.
+/// mode 0 = auto gain, 1 = absolute (follows the real level), 2 = balanced (auto-gain shape scaled by the
+/// real volume `rms`, so quiet music gives small bars). In modes 0 and 2 every bar also tracks its own
+/// recent peak, so bass, vocals and high instruments each get a full-range reaction.
+#[allow(clippy::too_many_arguments)]
+fn shape_levels(levels: &[f32; NUM_BARS], frame_max: f32, rms: f32, peak: &mut f32, band: &mut [f32; NUM_BARS], decay: f32, mode: u32, sens: f32, gamma: f32) -> [f32; NUM_BARS] {
     let mut target = [0f32; NUM_BARS];
     if mode == 1 {
         for i in 0..NUM_BARS {
-            let db = 20.0 * (levels[i] + 1e-9).log10();
-            target[i] = (((db + 65.0) / 50.0).clamp(0.0, 1.0).powf(1.4) * sens).clamp(0.0, 1.0);
+            target[i] = ((levels[i] / ABS_REF).powf(gamma) * sens).clamp(0.0, 1.0);
         }
+        return target;
+    }
+    // instant attack, time-based release, floored at MIN_PEAK
+    *peak = frame_max.max(*peak * decay).max(MIN_PEAK);
+    for i in 0..NUM_BARS {
+        band[i] = levels[i].max(band[i] * decay).max(MIN_PEAK * 0.5);
+    }
+    let vol = if mode == 2 {
+        let v = ((20.0 * rms.max(1e-6).log10() + 52.0) / 38.0).clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
     } else {
-        // instant attack, time-based release, floored at MIN_PEAK
-        *peak = frame_max.max(*peak * decay).max(MIN_PEAK);
-        let vol = if mode == 2 {
-            let v = ((20.0 * frame_max.log10() + 58.0) / 48.0).clamp(0.0, 1.0);
-            v * v * (3.0 - 2.0 * v)
-        } else {
-            1.0
-        };
-        for i in 0..NUM_BARS {
-            target[i] = ((levels[i] / *peak).powf(gamma) * vol * sens).clamp(0.0, 1.0);
-        }
+        1.0
+    };
+    for i in 0..NUM_BARS {
+        let reference = (0.35 * *peak + 0.65 * band[i]).max(0.25 * *peak);
+        target[i] = ((levels[i] / reference).powf(gamma) * vol * sens).clamp(0.0, 1.0);
     }
     target
 }
@@ -383,10 +442,10 @@ impl RingCfg {
 
 // ---- settings tab layout (shared by drawing and mouse hit-testing) ----
 const SET_TOP: f32 = 124.0;
-const SET_ROW: f32 = 28.0;
+const SET_ROW: f32 = 26.0;
 const SET_COL_W: f32 = 330.0;
 const SLIDER_LEN: f32 = 140.0;
-const SET_PREVIEW: (f32, f32, f32) = (148.0, 352.0, 100.0); // live ring preview: x, y, size
+const SET_PREVIEW: (f32, f32, f32) = (152.0, 368.0, 88.0); // live ring preview: x, y, size
 
 struct SRow {
     ctl: Option<usize>, // index into CTLS; None = section title
@@ -402,7 +461,7 @@ fn ctl_index(id: usize) -> usize {
 
 fn settings_rows() -> Vec<SRow> {
     let sections: [(usize, &'static str, &'static [usize]); 4] = [
-        (0, "SOUND RESPONSE", &[S_GAIN, S_SENS, S_SMOOTH, S_PUNCH]),
+        (0, "SOUND RESPONSE", &[S_GAIN, S_SENS, S_TILT, S_SMOOTH, S_PUNCH]),
         (0, "COLORS", &[S_RGB, S_RGB_SPEED]),
         (1, "TASKBAR PILL", &[S_PILL_STYLE, S_PILL_PEAKS, S_PILL_H, S_PILL_HIDE]),
         (1, "DASHBOARD RING", &[S_RING_STYLE, S_RING_BARS, S_RING_GLOW, S_RING_PEAKS, S_RING_LEN]),
@@ -426,9 +485,9 @@ fn settings_rows() -> Vec<SRow> {
 fn ctl_widget_rect(row: &SRow, kind: Kind) -> (f32, f32, f32, f32) {
     let x0 = row.x + row.w - 190.0;
     match kind {
-        Kind::Slider { .. } => (x0 - 8.0, row.y + 2.0, SLIDER_LEN + 16.0, 24.0),
-        Kind::Toggle => (row.x + row.w - 44.0, row.y + 2.0, 44.0, 24.0),
-        Kind::Choice(_) => (x0 + 60.0, row.y + 1.0, 130.0, 26.0),
+        Kind::Slider { .. } => (x0 - 8.0, row.y + 1.0, SLIDER_LEN + 16.0, 24.0),
+        Kind::Toggle => (row.x + row.w - 44.0, row.y + 1.0, 44.0, 24.0),
+        Kind::Choice(_) => (x0 + 60.0, row.y + 1.0, 130.0, 24.0),
     }
 }
 
@@ -462,7 +521,7 @@ fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: 
         };
         let c = &CTLS[ci];
         let v = st.v[c.id];
-        let yc = row.y + 14.0;
+        let yc = row.y + 13.0;
         f.draw(cv, FontId::Mono, 12.0, row.x, yc, c.label, P_FG, Al::L);
         let x0 = row.x + row.w - 190.0;
         match c.kind {
@@ -481,13 +540,12 @@ fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: 
             }
             Kind::Choice(opts) => {
                 let bx = x0 + 60.0;
-                cv.rrect(bx, row.y + 3.0, 130.0, 22.0, 8.0, [255, 255, 255, 15]);
+                cv.rrect(bx, row.y + 2.0, 130.0, 22.0, 8.0, [255, 255, 255, 15]);
                 let name = opts.get(v as usize).copied().unwrap_or("");
                 f.draw(cv, FontId::Mono, 12.0, bx + 65.0, yc, name, P_FG, Al::C);
             }
         }
     }
-    f.draw(cv, FontId::Mono, 10.0, SET_PREVIEW.0 + SET_PREVIEW.2 / 2.0, SET_PREVIEW.1 + SET_PREVIEW.2 + 6.0, "live preview", D_MUTED, Al::C);
 }
 // <<PORTABLE-END>>
 
@@ -2182,6 +2240,7 @@ struct AudioProc {
     fft: Arc<dyn rustfft::Fft<f32>>,
     scratch: Vec<rustfft::num_complex::Complex<f32>>,
     peak: f32,
+    band_peak: [f32; NUM_BARS],
     decay: f32,
     active: bool, // last published block was loud enough to show bars
     woke_at: Instant, // last time the UI thread was woken
@@ -2193,35 +2252,10 @@ impl AudioProc {
         let fft = planner.plan_fft_forward(BLOCK);
         let window: Vec<f32> = (0..BLOCK).map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / (BLOCK as f32 - 1.0)).cos()).collect();
 
-        // frequency ranges per bar (smoothstep-warped, like the Python version)
-        let top = FREQ_MAX.min(rate / 2.0 - 1.0);
-        let bins: Vec<f32> = (0..=BLOCK / 2).map(|k| k as f32 * rate / BLOCK as f32).collect();
-        let edge = |i: usize| -> f32 {
-            let lin = i as f32 / NUM_BARS as f32;
-            let warped = lin * lin * (3.0 - 2.0 * lin);
-            FREQ_MIN + (top - FREQ_MIN) * warped
-        };
-        let mut ranges = Vec::with_capacity(NUM_BARS);
-        let mut last_hi = 0usize;
-        for i in 0..NUM_BARS {
-            let (e0, e1) = (edge(i), edge(i + 1));
-            let lo = bins.partition_point(|&b| b < e0).max(last_hi);
-            let hi = bins.partition_point(|&b| b < e1).max(lo + 1);
-            ranges.push((lo, hi));
-            last_hi = hi;
-        }
+        let ranges = band_ranges(rate);
+        let eq = [1.0f32; NUM_BARS]; // the real curve is built per block from the bass/treble setting
 
-        // EQ curve resampled to NUM_BARS
-        let base = [1.0f32, 1.3, 1.8, 2.2, 2.5, 2.8, 3.2, 4.5, 5.5, 6.5];
-        let mut eq = [1.0f32; NUM_BARS];
-        for (i, e) in eq.iter_mut().enumerate() {
-            let x = i as f32 / (NUM_BARS - 1) as f32 * (base.len() - 1) as f32;
-            let i0 = x.floor() as usize;
-            let i1 = (i0 + 1).min(base.len() - 1);
-            let f = x - i0 as f32;
-            *e = base[i0] * (1.0 - f) + base[i1] * f;
-        }
-        let decay = 0.5f32.powf(BLOCK as f32 / rate / AUTO_GAIN_HALF_LIFE.max(0.1));
+        let decay = 0.5f32.powf(HOP as f32 / rate / AUTO_GAIN_HALF_LIFE.max(0.1));
         AudioProc {
             out,
             channels: channels.max(1),
@@ -2232,6 +2266,7 @@ impl AudioProc {
             fft,
             scratch: vec![rustfft::num_complex::Complex::new(0.0, 0.0); BLOCK],
             peak: MIN_PEAK,
+            band_peak: [MIN_PEAK; NUM_BARS],
             active: false,
             woke_at: Instant::now(),
             decay,
@@ -2257,7 +2292,7 @@ impl AudioProc {
     fn drain(&mut self) {
         while self.buf.len() >= BLOCK {
             self.process();
-            self.buf.drain(..BLOCK);
+            self.buf.drain(..HOP);
         }
     }
 
@@ -2289,23 +2324,9 @@ impl AudioProc {
             self.scratch[i] = rustfft::num_complex::Complex::new(self.buf[i] * self.window[i], 0.0);
         }
         self.fft.process(&mut self.scratch);
-        let norm = BLOCK as f32 / 2.0;
-        let nb = BLOCK / 2 + 1;
-        let mut levels = [0f32; NUM_BARS];
-        for (i, &(lo, hi)) in self.ranges.iter().enumerate() {
-            let hi = hi.min(nb);
-            let lo = lo.min(hi.saturating_sub(1));
-            let (mut sum, mut mx) = (0.0f32, 0.0f32);
-            for k in lo..hi {
-                let m = self.scratch[k].norm() / norm;
-                sum += m;
-                if m > mx {
-                    mx = m;
-                }
-            }
-            let cnt = (hi - lo).max(1) as f32;
-            levels[i] = ((sum / cnt) * 0.2 + mx * 0.8) * self.eq[i];
-        }
+        let eq = band_eq(A_TILT.load(Ordering::Relaxed) as i32);
+        let levels = band_levels(&self.scratch, BLOCK as f32 / 2.0, &self.ranges, &eq);
+        let rms = (self.buf[..BLOCK].iter().map(|v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
         let frame_max = levels.iter().cloned().fold(0.0f32, f32::max);
         let mode = A_MODE.load(Ordering::Relaxed);
         let sens = f32::from_bits(A_SENS.load(Ordering::Relaxed));
@@ -2314,7 +2335,7 @@ impl AudioProc {
         let mut target = [0f32; NUM_BARS];
         let mut vu = 0.0f32;
         if frame_max >= gate {
-            target = shape_levels(&levels, frame_max, &mut self.peak, self.decay, mode, sens, gamma);
+            target = shape_levels(&levels, frame_max, rms, &mut self.peak, &mut self.band_peak, self.decay, mode, sens, gamma);
             vu = target.iter().sum::<f32>() / NUM_BARS as f32;
         }
         self.publish(target, vu);
