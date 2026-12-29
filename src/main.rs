@@ -65,7 +65,6 @@ const AUTO_GAIN_HALF_LIFE: f32 = 3.0;
 const MIN_PEAK: f32 = 2e-3;
 const NOISE_GATE: f32 = 1e-3;
 
-const FRAMERATE: u32 = 60;
 const HIDE_IDLE_AFTER: f64 = 5.0;
 const PEEK_SECONDS: f64 = 5.0;
 const PEEK_SHOW_PAUSED_TITLE: bool = true;
@@ -81,7 +80,7 @@ const MEDIA_POLL_ACTIVE: f64 = 1.0;
 const MEDIA_POLL_IDLE: f64 = 2.0;
 const DEVICE_CHECK_SECONDS: f64 = 4.0;
 const BLOCK: usize = 4096; // FFT size: long enough to resolve bass
-const HOP: usize = 1024; // a new spectrum every HOP samples
+const HOP: usize = 512; // a new spectrum every HOP samples (~94 per second, so 60 fps stays smooth)
 const SILENCE: f32 = 1e-6; // blocks quieter than this skip the FFT entirely
 
 /// Logo shown whenever the current track has no artwork (the file sits next to main.rs).
@@ -93,7 +92,6 @@ const DASH_DWELL: Duration = Duration::from_millis(600); // hold on the bottom l
 const DASH_LINE_W: f32 = 120.0;
 const DASH_HOT_W: f32 = 240.0;
 const DOCK_H: f32 = 10.0;
-const DASH_FPS: u32 = 30;
 const PREVIEW_DELAY: Duration = Duration::from_millis(400);
 const SHOW_HOSTNAME: bool = false; // show the PC name (e.g. DESKTOP-XXXX) on the profile card
 const INTRO_TOTAL: f32 = 0.10 + 5.0 * 0.075 + 0.45; // seconds until every widget has slid in
@@ -150,7 +148,7 @@ static THEMES: [(&str, Rgba, Rgba); 7] = [
     ("Mono", [226, 232, 240, 255], [148, 163, 184, 255]),
 ];
 
-const NSET: usize = 17;
+const NSET: usize = 20;
 const S_THEME: usize = 0;
 const S_RGB: usize = 1;
 const S_RGB_SPEED: usize = 2;
@@ -168,9 +166,12 @@ const S_RING_GLOW: usize = 13;
 const S_RING_PEAKS: usize = 14;
 const S_RING_LEN: usize = 15;
 const S_TILT: usize = 16;
+const S_PILL_ON: usize = 17;
+const S_FPS: usize = 18;
+const S_STARTUP: usize = 19;
 const S_KEYS: [&str; NSET] =
-    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length", "tilt"];
-const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100, 50];
+    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length", "tilt", "pill_on", "fps", "startup"];
+const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100, 50, 1, 0, 0];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -186,14 +187,17 @@ struct Ctl {
     unit: &'static str,
 }
 
-static CTLS: [Ctl; 16] = [
+static CTLS: [Ctl; 19] = [
     Ctl { id: S_GAIN, label: "Level mode", kind: Kind::Choice(&["Auto", "Absolute", "Balanced"]), unit: "" },
     Ctl { id: S_SENS, label: "Sensitivity", kind: Kind::Slider { min: 20, max: 100, step: 5 }, unit: "%" },
     Ctl { id: S_SMOOTH, label: "Smoothness", kind: Kind::Slider { min: 0, max: 95, step: 5 }, unit: "%" },
     Ctl { id: S_TILT, label: "Bass / treble", kind: Kind::Slider { min: 0, max: 100, step: 5 }, unit: "" },
     Ctl { id: S_PUNCH, label: "Punch", kind: Kind::Slider { min: 30, max: 100, step: 5 }, unit: "%" },
+    Ctl { id: S_FPS, label: "Frame rate", kind: Kind::Choice(&["60 fps", "30 fps"]), unit: "" },
+    Ctl { id: S_STARTUP, label: "Start with Windows", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_RGB, label: "RGB visualizers", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_RGB_SPEED, label: "RGB speed", kind: Kind::Slider { min: 1, max: 10, step: 1 }, unit: "" },
+    Ctl { id: S_PILL_ON, label: "Show pill", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_PILL_STYLE, label: "Bar style", kind: Kind::Choice(&["Bars", "Mirror"]), unit: "" },
     Ctl { id: S_PILL_PEAKS, label: "Peak caps", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_PILL_H, label: "Bar height", kind: Kind::Slider { min: 8, max: 22, step: 1 }, unit: " px" },
@@ -295,12 +299,19 @@ static A_MODE: AtomicU32 = AtomicU32::new(2);
 static A_SENS: AtomicU32 = AtomicU32::new(0x3F8C_CCCD); // 1.1
 static A_GAMMA: AtomicU32 = AtomicU32::new(0x3F0C_CCCD); // 0.55
 static A_TILT: AtomicU32 = AtomicU32::new(50);
+static VIS_FPS: AtomicU32 = AtomicU32::new(60);
+
+/// Frame rate of both visualizers (the Frame rate setting).
+fn vis_fps() -> u32 {
+    VIS_FPS.load(Ordering::Relaxed).clamp(15, 144)
+}
 
 fn set_audio_params(s: &Settings) {
     A_MODE.store(s.v[S_GAIN] as u32, Ordering::Relaxed);
     A_SENS.store((s.v[S_SENS] as f32 / 50.0).to_bits(), Ordering::Relaxed);
     A_GAMMA.store((s.v[S_PUNCH] as f32 / 100.0).to_bits(), Ordering::Relaxed);
     A_TILT.store(s.v[S_TILT] as u32, Ordering::Relaxed);
+    VIS_FPS.store(if s.v[S_FPS] == 1 { 30 } else { 60 }, Ordering::Relaxed);
 }
 
 const BAND_LO: f32 = 40.0; // lowest frequency shown (bass)
@@ -442,7 +453,7 @@ impl RingCfg {
 
 // ---- settings tab layout (shared by drawing and mouse hit-testing) ----
 const SET_TOP: f32 = 124.0;
-const SET_ROW: f32 = 26.0;
+const SET_ROW: f32 = 24.0;
 const SET_COL_W: f32 = 330.0;
 const SLIDER_LEN: f32 = 140.0;
 const SET_PREVIEW: (f32, f32, f32) = (152.0, 368.0, 88.0); // live ring preview: x, y, size
@@ -460,10 +471,11 @@ fn ctl_index(id: usize) -> usize {
 }
 
 fn settings_rows() -> Vec<SRow> {
-    let sections: [(usize, &'static str, &'static [usize]); 4] = [
+    let sections: [(usize, &'static str, &'static [usize]); 5] = [
         (0, "SOUND RESPONSE", &[S_GAIN, S_SENS, S_TILT, S_SMOOTH, S_PUNCH]),
         (0, "COLORS", &[S_RGB, S_RGB_SPEED]),
-        (1, "TASKBAR PILL", &[S_PILL_STYLE, S_PILL_PEAKS, S_PILL_H, S_PILL_HIDE]),
+        (0, "GENERAL", &[S_FPS, S_STARTUP]),
+        (1, "TASKBAR PILL", &[S_PILL_ON, S_PILL_STYLE, S_PILL_PEAKS, S_PILL_H, S_PILL_HIDE]),
         (1, "DASHBOARD RING", &[S_RING_STYLE, S_RING_BARS, S_RING_GLOW, S_RING_PEAKS, S_RING_LEN]),
     ];
     let mut ys = [SET_TOP; 2];
@@ -471,12 +483,12 @@ fn settings_rows() -> Vec<SRow> {
     for &(col, title, ids) in sections.iter() {
         let x = 33.0 + col as f32 * 362.0;
         rows.push(SRow { ctl: None, title, x, y: ys[col], w: SET_COL_W });
-        ys[col] += 24.0;
+        ys[col] += 22.0;
         for &id in ids.iter() {
             rows.push(SRow { ctl: Some(ctl_index(id)), title: "", x, y: ys[col], w: SET_COL_W });
             ys[col] += SET_ROW;
         }
-        ys[col] += 6.0;
+        ys[col] += 8.0;
     }
     rows
 }
@@ -489,6 +501,16 @@ fn ctl_widget_rect(row: &SRow, kind: Kind) -> (f32, f32, f32, f32) {
         Kind::Toggle => (row.x + row.w - 44.0, row.y + 1.0, 44.0, 24.0),
         Kind::Choice(_) => (x0 + 60.0, row.y + 1.0, 130.0, 24.0),
     }
+}
+
+/// "Quit" button in the settings tab (the pill's right-click quit popup is not available while the pill is off).
+fn set_quit_rect() -> (f32, f32, f32, f32) {
+    (655.0, 82.0, 72.0, 24.0)
+}
+
+/// "Reset" button: puts every setting back to its default.
+fn set_reset_rect() -> (f32, f32, f32, f32) {
+    (569.0, 82.0, 76.0, 24.0)
 }
 
 /// (x, y, radius) of colour-theme swatch `i`.
@@ -509,7 +531,13 @@ fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: 
         cv.circle(cx, cy, r, c1);
         cv.circle(cx + r * 0.3, cy + r * 0.3, r * 0.5, c2);
     }
-    f.draw(cv, FontId::Mono, 12.0, 727.0, 94.0, THEMES[sel].0, acc, Al::R);
+    f.draw(cv, FontId::Mono, 12.0, 460.0, 94.0, THEMES[sel].0, acc, Al::L);
+    let q = set_quit_rect();
+    cv.rrect(q.0, q.1, q.2, q.3, 8.0, [239, 68, 68, 40]);
+    f.draw(cv, FontId::Mono, 12.0, q.0 + q.2 / 2.0, q.1 + q.3 / 2.0, "Quit", [252, 165, 165, 255], Al::C);
+    let r = set_reset_rect();
+    cv.rrect(r.0, r.1, r.2, r.3, 8.0, [255, 255, 255, 20]);
+    f.draw(cv, FontId::Mono, 12.0, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, "Reset", P_FG, Al::C);
     cv.line(33.0, 116.0, 727.0, 116.0, 1.0, [255, 255, 255, 18]);
     for row in settings_rows() {
         let ci = match row.ctl {
@@ -1632,6 +1660,43 @@ fn raise_overlay(hwnd: HWND) {
         }
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+}
+
+/// True while the taskbar's own UI (its right-click menu, the Windows 11 taskbar-settings flyout) has the focus.
+/// Pushing our topmost windows back on top at that moment would cover that menu.
+fn shell_ui_active() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, cls.as_mut_ptr(), 64);
+        if n <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&cls[..n as usize]);
+        name == "#32768"
+            || name == "Shell_TrayWnd"
+            || name == "Shell_SecondaryTrayWnd"
+            || name == "TopLevelWindowForOverflowXamlIsland"
+            || name == "Windows.UI.Core.CoreWindow"
+            || name.starts_with("Xaml_WindowedPopup")
+    }
+}
+
+/// Periodic / focus-change version of `raise_overlay`: leaves the taskbar's menus alone and does nothing
+/// while the window is already on top (fewer z-order changes also means less work for the compositor).
+fn raise_overlay_soft(hwnd: HWND) {
+    if shell_ui_active() {
+        return;
+    }
+    unsafe {
+        if GetWindow(hwnd, GW_HWNDPREV).is_null() && IsWindowVisible(hwnd) != 0 {
+            return;
+        }
+    }
+    raise_overlay(hwnd);
 }
 
 fn apply_overlay_styles(hwnd: HWND) {
@@ -3426,7 +3491,7 @@ fn ring_rect(tab: usize) -> Option<(f32, f32, f32)> {
             let l = media_layout(true);
             Some((l.art_x, l.art_y, l.art))
         }
-        3 => Some(SET_PREVIEW),
+        3 => None, // the settings tab has no live ring preview (room is used by the controls)
         _ => None,
     }
 }
@@ -4094,6 +4159,10 @@ impl App {
             }
             return;
         }
+        if !self.pill_enabled() {
+            self.hide_pill();
+            return;
+        }
         self.pill_refresh_anchor();
         if !self.pill.visible {
             if !self.pill.anchored {
@@ -4112,18 +4181,28 @@ impl App {
             if self.pill.shown_geom != Some(self.pill_geom()) {
                 self.pill_present(None); // the taskbar or tray moved
             }
-            raise_overlay(self.pill.hwnd);
+            raise_overlay_soft(self.pill.hwnd);
         }
     }
 
     /// Tell the media thread whether anything on screen currently shows media info.
     fn media_demand_sync(&mut self) {
-        let want = self.pill.bars_visible || self.pill.peeking || self.popup.visible || self.panel.visible;
+        let want = (self.pill_enabled() && (self.pill.bars_visible || self.pill.peeking || self.popup.visible)) || self.panel.visible;
         self.media.set_active(want);
     }
 
     fn pill_update(&mut self) {
         if self.closing {
+            return;
+        }
+        if !self.pill_enabled() {
+            // pill switched off: no timer, no painting
+            if self.pill.tick_ms != 0 {
+                self.pill.tick_ms = 0;
+                unsafe {
+                    KillTimer(self.pill.hwnd, ID_TICK);
+                }
+            }
             return;
         }
         let now = now_s();
@@ -4154,7 +4233,7 @@ impl App {
                 self.pill.stall_logged = now;
                 log(&format!("stall: {} ms between visualizer frames", gap.as_millis()));
             }
-            let (rise, fall, dt) = timed_smoothing(self.pill.rise, self.pill.fall, &mut self.pill.step_at, 1.0 / FRAMERATE as f32);
+            let (rise, fall, dt) = timed_smoothing(self.pill.rise, self.pill.fall, &mut self.pill.step_at, 1.0 / vis_fps() as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.pill.display[i];
@@ -4692,9 +4771,9 @@ impl App {
             set_hit_rect(T_DOCK, self.dock.x, self.dock.y, self.dock.x + self.dock.w, self.dock.y + self.dock.h);
             log("dock line shown");
         }
-        raise_overlay(self.dock.hwnd);
+        raise_overlay_soft(self.dock.hwnd);
         if self.panel.visible {
-            raise_overlay(self.panel.hwnd);
+            raise_overlay_soft(self.panel.hwnd);
         }
     }
 
@@ -5038,7 +5117,7 @@ impl App {
         raise_overlay(self.panel.hwnd);
         set_pop_rect(2, fx, fy, fx + pw, fy + ph);
         self.sync_hook();
-        self.panel.frame_ms = 1000 / DASH_FPS;
+        self.panel.frame_ms = 1000 / vis_fps();
         unsafe {
             SetTimer(self.panel.hwnd, ID_ANIM, 16, None);
             SetTimer(self.panel.hwnd, ID_TICK, 100, None);
@@ -5228,7 +5307,7 @@ impl App {
         let was_live = self.panel.live;
         if fresh || was_live {
             let tgt = if fresh { target } else { [0.0; NUM_BARS] };
-            let (rise, fall, dt) = timed_smoothing(self.panel.rise, self.panel.fall, &mut self.panel.step_at, 1.0 / DASH_FPS as f32);
+            let (rise, fall, dt) = timed_smoothing(self.panel.rise, self.panel.fall, &mut self.panel.step_at, 1.0 / vis_fps() as f32);
             let mut mx = 0.0f32;
             for i in 0..NUM_BARS {
                 let d = self.panel.display[i];
@@ -5264,7 +5343,7 @@ impl App {
                 }
             }
         }
-        let want = if self.panel.live { 1000 / DASH_FPS } else { 120 };
+        let want = if self.panel.live { 1000 / vis_fps() } else { 120 };
         if want != self.panel.frame_ms {
             self.panel.frame_ms = want;
             unsafe {
@@ -5296,7 +5375,7 @@ impl App {
         self.hide_preview();
         unsafe {
             if tab != 2 {
-                self.panel.frame_ms = 1000 / DASH_FPS;
+                self.panel.frame_ms = 1000 / vis_fps();
                 SetTimer(self.panel.hwnd, ID_FRAME, self.panel.frame_ms, None);
             } else {
                 KillTimer(self.panel.hwnd, ID_FRAME);
@@ -5735,6 +5814,40 @@ impl App {
 // ============================================================================
 impl App {
     /// Rainbow phase 0..1 (moves with time; the speed is a setting).
+    fn pill_enabled(&self) -> bool {
+        self.settings.v[S_PILL_ON] == 1
+    }
+
+    /// Hide the taskbar pill (setting turned off) and reset it so it starts clean when switched on again.
+    fn hide_pill(&mut self) {
+        self.close_media_popup();
+        self.close_quit_popup();
+        if self.pill.visible {
+            unsafe {
+                ShowWindow(self.pill.hwnd, SW_HIDE);
+            }
+            self.pill.visible = false;
+        }
+        clear_hit_rect(T_PILL);
+        self.pill.bars_visible = false;
+        self.pill.peeking = false;
+        self.pill.peek_until = 0.0;
+        self.pill.paint_vis = false;
+        self.pill.text.clear();
+        self.pill.paint_text.clear();
+        self.pill.animating = false;
+        self.pill.w_cur = 24.0;
+        self.pill.anim_from = 24.0;
+        self.pill.anim_to = 24.0;
+        self.pill.anim_end = 24.0;
+        self.pill.base_key = None;
+        self.pill.shown_geom = None;
+        self.pill.live = false;
+        self.pill.prev_live = false;
+        self.pill.display = [0.0; NUM_BARS];
+        self.pill.peaks = [0.0; NUM_BARS];
+    }
+
     fn vis_hue(&self) -> f32 {
         ((now_s() * 0.03 * self.settings.v[S_RGB_SPEED] as f64) % 1.0) as f32
     }
@@ -5764,14 +5877,32 @@ impl App {
         self.accent2 = a2;
         self.dash_accent = d1;
         self.dash_accent2 = d2;
-        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], FRAMERATE);
+        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], vis_fps());
         self.pill.rise = r;
         self.pill.fall = f;
-        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], DASH_FPS);
+        let (r, f) = smooth_rates(self.settings.v[S_SMOOTH], vis_fps());
         self.panel.rise = r;
         self.panel.fall = f;
-        self.pill.base_key = None; // force a full pill repaint
-        self.pill_paint();
+        if id == S_FPS {
+            self.pill.fast_ms = (1000 / vis_fps()).max(1);
+            self.panel.frame_ms = 0; // the panel retargets its timer on the next frame
+        }
+        if id == S_STARTUP {
+            set_startup(self.settings.v[S_STARTUP] == 1);
+        }
+        if id == S_PILL_ON {
+            if self.pill_enabled() {
+                self.pill_keep_on_top(); // shows it again
+            } else {
+                self.hide_pill();
+            }
+            self.pill_update(); // starts or stops the pill's timer
+            self.media_demand_sync();
+        }
+        if self.pill_enabled() {
+            self.pill.base_key = None; // force a full pill repaint
+            self.pill_paint();
+        }
         if self.popup.visible {
             self.popup_draw(true);
         }
@@ -5802,6 +5933,21 @@ impl App {
     }
 
     fn settings_down(&mut self, x: f32, y: f32) {
+        if in_rect(set_reset_rect(), x, y) {
+            log("settings reset to defaults");
+            for id in 0..NSET {
+                self.set_setting(id, S_DEFAULT[id], false);
+            }
+            self.settings.save();
+            return;
+        }
+        if in_rect(set_quit_rect(), x, y) {
+            log("quit requested from the settings tab");
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return;
+        }
         for i in 0..THEMES.len() {
             let (cx, cy, r) = swatch_pos(i);
             if (x - cx).hypot(y - cy) <= r + 4.0 {
@@ -5904,11 +6050,14 @@ fn build_app() -> Result<App, String> {
 
         let settings = Settings::load();
         set_audio_params(&settings);
+        if settings.v[S_STARTUP] == 1 {
+            set_startup(true); // keeps the Run entry pointing at the current exe
+        }
         let win_accent = windows_accent();
         let (accent, accent2, dash_accent, dash_accent2) = theme_colors(&settings, win_accent);
         let k = settings.v[S_SMOOTH] as f32 / 100.0;
-        let r = 60.0 / DASH_FPS.max(1) as f32;
-        let pill_r = 60.0 / FRAMERATE.max(1) as f32;
+        let r = 60.0 / vis_fps().max(1) as f32;
+        let pill_r = 60.0 / vis_fps().max(1) as f32;
         let long_ago = now_s() - 1.0e9;
         let past = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
 
@@ -5968,8 +6117,8 @@ fn build_app() -> Result<App, String> {
                 st_t: -1.0,
                 popup_t: 0.0,
                 tick_ms: IDLE_TICK_MS,
-                fast_ms: (1000 / FRAMERATE.max(1)).max(1),
-                // per-tick smoothing, rescaled so FRAMERATE can be lowered without slowing the bars
+                fast_ms: (1000 / vis_fps().max(1)).max(1),
+                // per-tick smoothing, rescaled so vis_fps() can be lowered without slowing the bars
                 rise: 1.0 - (0.7 * k).powf(pill_r),
                 fall: (0.70 + 0.30 * k).powf(pill_r),
                 step_at: Instant::now(),
@@ -6043,7 +6192,7 @@ fn build_app() -> Result<App, String> {
                 peaks: [0.0; NUM_BARS],
                 drag_ctl: None,
                 live: false,
-                frame_ms: 1000 / DASH_FPS.max(1),
+                frame_ms: 1000 / vis_fps().max(1),
                 rise: 1.0 - (0.7 * k).powf(r),
                 fall: (0.70 + 0.30 * k).powf(r),
                 snapshot: None,
@@ -6166,4 +6315,20 @@ fn main() {
         }
     });
     log("exited cleanly");
+}
+
+
+/// Adds or removes the Run-at-login entry for the current user (HKCU, no admin needed).
+fn set_startup(on: bool) {
+    use std::os::windows::process::CommandExt;
+    let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let exe = std::env::current_exe().ok().map(|p| format!(""{}"", p.display()));
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("reg");
+        match (on, exe) {
+            (true, Some(exe)) => cmd.args(["add", key, "/v", "TaskbarMedia", "/t", "REG_SZ", "/d", exe.as_str(), "/f"]),
+            _ => cmd.args(["delete", key, "/v", "TaskbarMedia", "/f"]),
+        };
+        let _ = cmd.creation_flags(0x0800_0000).output();
+    });
 }
