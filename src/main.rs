@@ -6322,7 +6322,7 @@ fn main() {
 fn set_startup(on: bool) {
     use std::os::windows::process::CommandExt;
     let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    let exe = std::env::current_exe().ok().map(|p| format!(""{}"", p.display()));
+    let exe = std::env::current_exe().ok().map(|p| format!("{q}{}{q}", p.display(), q = '"'));
     std::thread::spawn(move || {
         let mut cmd = std::process::Command::new("reg");
         match (on, exe) {
