@@ -66,9 +66,6 @@ Your settings are saved in `taskbar_media.ini` next to the exe. A log is written
 - Bluetooth connect and disconnect work by switching a device's audio services, which suits headphones and speakers but can be unreliable on some devices.
 - Lyrics depend on LRCLIB having the song. Some titles, especially from browsers, may not match.
 
-## Built with
-
-[tiny-skia](https://github.com/RazrFalcon/tiny-skia) and [fontdue](https://github.com/mooman219/fontdue) for drawing, [cpal](https://github.com/RustAudio/cpal) and [rustfft](https://github.com/ejmahler/RustFFT) for audio, and the Windows media, Bluetooth and DWM APIs.
 
 ---
 
