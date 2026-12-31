@@ -56,26 +56,6 @@ Everything is drawn on the CPU, so no GPU is needed. It's one small exe with no 
 
 Your settings are saved in `taskbar_media.ini` next to the exe. A log is written to `taskbar_media.log`.
 
-## Build it yourself
-
-You need [Rust](https://rustup.rs) with the Windows (MSVC) toolchain.
-
-```bash
-cargo build --release
-```
-
-The exe is at `target/release/taskbar_media.exe`. Always use a release build, because the CPU renderer is many times slower in debug.
-
-### Set your weather location
-
-Open `src/main.rs` and change these near the top:
-
-```rust
-const WEATHER_LAT: f64 = 23.8103;   // your latitude
-const WEATHER_LON: f64 = 90.4125;   // your longitude
-const WEATHER_FAHRENHEIT: bool = false;
-```
-
 ## Privacy
 
 - The visualizer listens to what your PC is *playing* (system audio loopback), never your microphone, and nothing is recorded or sent anywhere.
