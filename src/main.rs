@@ -21,7 +21,7 @@ use std::io::Write;
 use std::mem;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2919,9 +2919,21 @@ unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, _ev: u32, _hwnd: HWND, _o
 
 // ---- thumbnails ------------------------------------------------------------
 struct Thumb {
+    id: u64, // unique per decoded image (a memory address can be reused, so it cannot identify an image)
     w: u32,
     h: u32,
     rgba: Vec<u8>, // straight alpha
+}
+
+static THUMB_ID: AtomicU64 = AtomicU64::new(1);
+
+fn thumb_hash(t: &Thumb) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in t.rgba.iter().step_by(61) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Decode an image, centre-crop to a square, resize to `target` x `target`.
@@ -2935,14 +2947,14 @@ fn decode_thumb(bytes: &[u8], target: u32) -> Option<Thumb> {
     let (x0, y0) = ((w - side) / 2, (h - side) / 2);
     let sq = image::imageops::crop_imm(&img, x0, y0, side, side).to_image();
     let r = image::imageops::resize(&sq, target, target, image::imageops::FilterType::Triangle);
-    Some(Thumb { w: target, h: target, rgba: r.into_raw() })
+    Some(Thumb { id: THUMB_ID.fetch_add(1, Ordering::Relaxed), w: target, h: target, rgba: r.into_raw() })
 }
 
 /// The built-in logo, resampled straight to `d` physical px so it stays crisp.
 fn logo_pixmap(d: u32) -> Option<Pixmap> {
     let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
     let r = image::imageops::resize(&img, d, d, image::imageops::FilterType::Lanczos3);
-    thumb_to_pixmap(&Thumb { w: d, h: d, rgba: r.into_raw() })
+    thumb_to_pixmap(&Thumb { id: 0, w: d, h: d, rgba: r.into_raw() })
 }
 
 /// Logo pixmaps for every place album art appears, prepared once at startup.
@@ -3126,7 +3138,15 @@ fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportCon
 /// Artwork already read for recent tracks, so switching between sessions (several playing tabs)
 /// never re-decodes an image and the same `Arc` is handed out each time.
 struct ThumbCache {
-    map: HashMap<(String, String, String), (Option<Arc<Thumb>>, u32)>, // (artwork, read attempts)
+    map: HashMap<(String, String, String), ThumbEntry>,
+    last: HashMap<String, (String, u64)>, // per source: (track, picture hash) of the last confirmed artwork
+}
+
+struct ThumbEntry {
+    thumb: Option<Arc<Thumb>>,
+    tries: u32,
+    suspect: bool, // same picture as the previous track: maybe the old artwork that has not been replaced yet
+    hash: u64,
 }
 
 fn poll_session(
@@ -3145,12 +3165,28 @@ fn poll_session(
     if cache.map.len() > 12 && !cache.map.contains_key(&k) {
         cache.map.clear();
     }
-    let entry = cache.map.entry(k).or_insert((None, 0));
-    if entry.0.is_none() && entry.1 < 6 {
-        entry.1 += 1;
-        entry.0 = read_thumbnail(&props);
+    let track_id = format!("{}\u{1}{}", title, artist);
+    let prev = cache.last.get(&source).cloned();
+    let entry = cache.map.entry(k).or_insert(ThumbEntry { thumb: None, tries: 0, suspect: false, hash: 0 });
+    if (entry.thumb.is_none() && entry.tries < 6) || (entry.suspect && entry.tries < 30) {
+        entry.tries += 1;
+        if let Some(t) = read_thumbnail(&props) {
+            let h = thumb_hash(&t);
+            if entry.thumb.is_none() || h != entry.hash {
+                entry.thumb = Some(t);
+                entry.hash = h;
+            }
+            // Browsers often keep showing the previous track's picture for a while after the title changed.
+            // A picture equal to the previous track's is shown right away (same album is common), but re-read
+            // for a few seconds so the real artwork replaces it as soon as the app publishes it.
+            entry.suspect = matches!(&prev, Some((pid, ph)) if *pid != track_id && *ph == h);
+        }
     }
-    let thumb = entry.0.clone();
+    let thumb = entry.thumb.clone();
+    let (has, susp, hash) = (entry.thumb.is_some(), entry.suspect, entry.hash);
+    if has && !susp {
+        cache.last.insert(source.clone(), (track_id, hash));
+    }
 
     let info = s.GetPlaybackInfo()?;
     let playing = info.PlaybackStatus()? == Status::Playing;
@@ -3212,7 +3248,7 @@ fn media_thread(state: Arc<Mutex<MediaState>>, rx: mpsc::Receiver<MediaCmd>, sto
             return;
         }
     };
-    let mut cache = ThumbCache { map: HashMap::new() };
+    let mut cache = ThumbCache { map: HashMap::new(), last: HashMap::new() };
     while !stop.load(Ordering::Relaxed) {
         let mut delay = MEDIA_POLL_IDLE;
         match mgr.GetCurrentSession() {
@@ -5048,7 +5084,7 @@ fn timed_smoothing(rise: f32, fall: f32, since: &mut Instant, nominal: f32) -> (
 }
 
 fn arc_key(t: &Option<Arc<Thumb>>) -> usize {
-    t.as_ref().map(|a| Arc::as_ptr(a) as usize).unwrap_or(0)
+    t.as_ref().map(|a| a.id as usize).unwrap_or(0)
 }
 
 fn esc_down() -> bool {
