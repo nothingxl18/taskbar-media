@@ -791,6 +791,7 @@ static BT: Mutex<BtState> = Mutex::new(BtState { radio: None, devs: Vec::new(), 
 static BT_VER: AtomicU32 = AtomicU32::new(0);
 static BT_POLLING: AtomicBool = AtomicBool::new(false);
 static BT_OPEN: AtomicBool = AtomicBool::new(false);
+static BT_PARTIAL: AtomicBool = AtomicBool::new(false); // intro animation skips the profile card
 
 fn bt_open() -> bool {
     BT_OPEN.load(Ordering::Relaxed)
@@ -3770,6 +3771,9 @@ fn dash_prog_rect(big: bool) -> (f32, f32, f32, f32) {
 /// Per-widget entrance / exit animation: (slide offset in logical px, opacity), or None while hidden.
 fn widget_anim(intro: f32, outro: f32, idx: usize) -> Option<(f32, f32)> {
     let closing = outro >= 0.0;
+    if !closing && idx == 0 && BT_PARTIAL.load(Ordering::Relaxed) {
+        return Some((0.0, 1.0));
+    }
     let p = if closing {
         let delay = 5usize.saturating_sub(idx) as f32 * 0.03; // the last widget leaves first
         1.0 - ((outro - delay) / 0.17).clamp(0.0, 1.0)
@@ -5610,6 +5614,7 @@ impl App {
         let n = local_now();
         self.panel.tab = 0;
         BT_OPEN.store(false, Ordering::Relaxed);
+        BT_PARTIAL.store(false, Ordering::Relaxed);
         self.panel.bt_menu = None;
         self.panel.bt_scroll = 0;
         self.panel.bt_confirm = false;
@@ -5912,6 +5917,7 @@ impl App {
         }
         self.panel.tab = tab;
         BT_OPEN.store(false, Ordering::Relaxed);
+        BT_PARTIAL.store(false, Ordering::Relaxed);
         self.panel.bt_menu = None;
         self.panel.win_hover = None;
         self.panel.btn_hover = 0;
@@ -6505,9 +6511,13 @@ impl App {
         if open {
             bt_refresh();
         }
+        BT_PARTIAL.store(true, Ordering::Relaxed); // the profile card stays put; only the right side slides
         self.panel.opened_at = Instant::now();
         self.panel.intro_done = false;
         self.bt_redraw();
+        unsafe {
+            SetTimer(self.panel.hwnd, ID_ANIM, 16, None); // drives the slide-in until it finishes
+        }
     }
 
     fn bt_toggle_radio(&mut self) {
