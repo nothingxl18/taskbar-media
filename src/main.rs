@@ -577,6 +577,514 @@ fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: 
 }
 // <<PORTABLE-END>>
 
+// <<PORTABLE-BEGIN bt>>
+// ---- Bluetooth: data model and drawing (the Windows calls are further down) ----
+#[derive(Clone, PartialEq)]
+struct BtDev {
+    addr: u64,
+    name: String,
+    connected: bool,
+    audio: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct BtState {
+    radio: Option<bool>, // None = no Bluetooth adapter / unknown
+    devs: Vec<BtDev>,
+    busy: u64, // address being worked on; BT_BUSY_RADIO while the radio switches; 0 = idle
+    loaded: bool, // false until the first scan has finished
+}
+
+const BT_BUSY_RADIO: u64 = u64::MAX;
+const BT_ROWS: usize = 5;
+
+impl BtState {
+    fn new() -> BtState {
+        BtState { radio: None, devs: Vec::new(), busy: 0, loaded: false }
+    }
+    fn connected(&self) -> Vec<&BtDev> {
+        self.devs.iter().filter(|d| d.connected).collect()
+    }
+}
+
+fn bt_trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+        t.push('\u{2026}');
+        t
+    }
+}
+
+// profile-card chip (dashboard coordinates)
+fn bt_chip_rect() -> (f32, f32, f32, f32) {
+    (29.0, 322.0, 208.0, 38.0)
+}
+fn bt_chip_toggle_rect() -> (f32, f32, f32, f32) {
+    (29.0 + 208.0 - 56.0, 322.0, 56.0, 38.0)
+}
+
+// full Bluetooth view (replaces the right-hand side of the dashboard tab)
+fn bt_panel_rect() -> (f32, f32, f32, f32) {
+    (261.0, 67.0, 482.0, 396.0)
+}
+fn bt_back_rect() -> (f32, f32, f32, f32) {
+    (273.0, 79.0, 32.0, 32.0)
+}
+fn bt_refresh_rect() -> (f32, f32, f32, f32) {
+    (609.0, 79.0, 32.0, 32.0)
+}
+fn bt_gear_rect() -> (f32, f32, f32, f32) {
+    (649.0, 79.0, 32.0, 32.0)
+}
+fn bt_toggle_rect() -> (f32, f32, f32, f32) {
+    (689.0, 79.0, 44.0, 32.0)
+}
+fn bt_row_rect(v: usize) -> (f32, f32, f32, f32) {
+    (273.0, 152.0 + v as f32 * 58.0, 458.0, 52.0)
+}
+fn bt_act_rect(v: usize) -> (f32, f32, f32, f32) {
+    let r = bt_row_rect(v);
+    (r.0 + r.2 - 40.0 - 100.0, r.1 + 12.0, 92.0, 28.0)
+}
+fn bt_more_rect(v: usize) -> (f32, f32, f32, f32) {
+    let r = bt_row_rect(v);
+    (r.0 + r.2 - 40.0, r.1 + 12.0, 28.0, 28.0)
+}
+const BT_MENU_W: f32 = 176.0;
+const BT_MENU_ITEM: f32 = 30.0;
+/// Dropdown for the row at visible position `v`: opens below the row, or above for the lower rows.
+fn bt_menu_rect(v: usize) -> (f32, f32, f32, f32) {
+    let r = bt_row_rect(v);
+    let h = BT_MENU_ITEM * 3.0 + 8.0;
+    let y = if v >= 3 { r.1 + 8.0 - h } else { r.1 + r.3 - 6.0 };
+    (r.0 + r.2 - 40.0 - BT_MENU_W + 28.0, y, BT_MENU_W, h)
+}
+fn bt_menu_item_rect(v: usize, k: usize) -> (f32, f32, f32, f32) {
+    let m = bt_menu_rect(v);
+    (m.0 + 4.0, m.1 + 4.0 + k as f32 * BT_MENU_ITEM, m.2 - 8.0, BT_MENU_ITEM)
+}
+
+fn bt_toggle(cv: &mut Canvas, x: f32, cy: f32, on: bool, acc: Rgba, dim: bool) {
+    let a = if dim { 90 } else { 255 };
+    cv.rrect(x, cy - 9.0, 34.0, 18.0, 9.0, if on { with_alpha(acc, a) } else { [255, 255, 255, 34] });
+    cv.circle(x + if on { 25.0 } else { 9.0 }, cy, 7.0, with_alpha(P_WHITE, a));
+}
+
+fn bt_sub_text(st: &BtState) -> String {
+    match st.radio {
+        None => (if st.loaded { "Not available" } else { "Checking\u{2026}" }).to_string(),
+        Some(false) => "Off".to_string(),
+        Some(true) => {
+            let c = st.connected();
+            match c.len() {
+                0 => "On \u{b7} not connected".to_string(),
+                1 => bt_trunc(&c[0].name, 20),
+                n => format!("{} +{}", bt_trunc(&c[0].name, 14), n - 1),
+            }
+        }
+    }
+}
+
+/// Small Bluetooth chip with an on/off switch, drawn in the profile card.
+fn draw_bt_chip(cv: &mut Canvas, f: &mut Fonts, st: &BtState, acc: Rgba) {
+    let (x, y, w, h) = bt_chip_rect();
+    let on = st.radio == Some(true);
+    cv.rrect(x, y, w, h, 12.0, [255, 255, 255, 14]);
+    let (cx, cy) = (x + 21.0, y + h / 2.0);
+    cv.circle(cx, cy, 13.0, if on { with_alpha(acc, 55) } else { [255, 255, 255, 18] });
+    f.draw(cv, FontId::Icons, 13.0, cx, cy, "\u{E702}", if on { acc } else { D_DIM }, Al::C);
+    f.draw(cv, FontId::Mono, 12.0, x + 42.0, y + 14.0, "Bluetooth", P_FG, Al::L);
+    let sub = if st.busy == BT_BUSY_RADIO { "Switching\u{2026}".to_string() } else { bt_sub_text(st) };
+    f.draw(cv, FontId::Mono, 10.5, x + 42.0, y + 28.0, &sub, if on { acc } else { D_DIM }, Al::L);
+    bt_toggle(cv, x + w - 46.0, y + h / 2.0, on, acc, st.radio.is_none());
+}
+
+fn draw_bt_button(cv: &mut Canvas, f: &mut Fonts, r: (f32, f32, f32, f32), glyph: &str, col: Rgba) {
+    cv.rrect(r.0, r.1, r.2, r.3, r.3 / 2.0, [255, 255, 255, 15]);
+    f.draw(cv, FontId::Icons, 13.0, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, glyph, col, Al::C);
+}
+
+/// The full Bluetooth view: header with switch, then the saved devices.
+fn draw_bt_panel(cv: &mut Canvas, f: &mut Fonts, st: &BtState, menu: Option<usize>, scroll: usize, confirm: bool, acc: Rgba) {
+    let (x, y, w, h) = bt_panel_rect();
+    cv.rrect(x, y, w, h, 16.0, D_CARD);
+    let on = st.radio == Some(true);
+    draw_bt_button(cv, f, bt_back_rect(), "\u{E76B}", P_FG);
+    f.draw(cv, FontId::MonoB, 15.0, x + 56.0, y + 21.0, "Bluetooth", P_FG, Al::L);
+    let tw = f.width(cv.s, FontId::MonoB, 15.0, "Bluetooth");
+    let (bx, by) = (x + 56.0 + tw + 10.0, y + 11.0);
+    cv.rrect(bx, by, 34.0, 18.0, 9.0, if on { with_alpha(acc, 60) } else { [255, 255, 255, 22] });
+    f.draw(cv, FontId::Mono, 10.5, bx + 17.0, by + 9.0, if on { "On" } else { "Off" }, if on { acc } else { D_DIM }, Al::C);
+    let sub = match st.radio {
+        None => "No Bluetooth adapter found".to_string(),
+        Some(false) => "Turned off".to_string(),
+        Some(true) if st.busy == BT_BUSY_RADIO => "Switching\u{2026}".to_string(),
+        Some(true) => {
+            let n = st.connected().len();
+            if n == 0 { "Not connected to any device".to_string() } else { format!("{} connected", n) }
+        }
+    };
+    f.draw(cv, FontId::Mono, 11.0, x + 56.0, y + 41.0, &sub, D_DIM, Al::L);
+    draw_bt_button(cv, f, bt_refresh_rect(), "\u{E72C}", P_FG);
+    draw_bt_button(cv, f, bt_gear_rect(), "\u{E713}", P_FG);
+    let t = bt_toggle_rect();
+    bt_toggle(cv, t.0 + 5.0, t.1 + t.3 / 2.0, on, acc, st.radio.is_none());
+    cv.line(x + 12.0, y + 56.0, x + w - 12.0, y + 56.0, 1.0, [255, 255, 255, 18]);
+
+    if st.radio.is_none() || !on {
+        let msg = if st.radio.is_none() { "No Bluetooth adapter was found." } else { "Turn Bluetooth on to see and connect devices." };
+        f.draw(cv, FontId::Mono, 13.0, x + w / 2.0, y + 200.0, msg, D_DIM, Al::C);
+        return;
+    }
+    f.draw(cv, FontId::MonoB, 11.0, x + 12.0, y + 76.0, "SAVED DEVICES", acc, Al::L);
+    f.draw(cv, FontId::Mono, 11.0, x + w - 12.0, y + 76.0, &format!("{} paired", st.devs.len()), D_DIM, Al::R);
+    if st.devs.is_empty() {
+        f.draw(cv, FontId::Mono, 13.0, x + w / 2.0, y + 200.0, "No paired devices yet.", D_DIM, Al::C);
+        f.draw(cv, FontId::Mono, 11.0, x + w / 2.0, y + 222.0, "Use the gear button to pair one in Windows settings.", D_DIM, Al::C);
+        return;
+    }
+    let shown = st.devs.len().saturating_sub(scroll).min(BT_ROWS);
+    for v in 0..shown {
+        let d = &st.devs[scroll + v];
+        let r = bt_row_rect(v);
+        let busy = st.busy == d.addr;
+        cv.rrect(r.0, r.1, r.2, r.3, 12.0, [255, 255, 255, if menu == Some(v) { 24 } else { 12 }]);
+        let (cx, cy) = (r.0 + 26.0, r.1 + r.3 / 2.0);
+        cv.circle(cx, cy, 16.0, if d.connected { with_alpha(acc, 55) } else { [255, 255, 255, 18] });
+        f.draw(cv, FontId::Icons, 14.0, cx, cy, if d.audio { "\u{E7F6}" } else { "\u{E772}" }, if d.connected { acc } else { D_DIM }, Al::C);
+        f.draw(cv, FontId::MonoB, 13.0, r.0 + 52.0, r.1 + 20.0, &bt_trunc(&d.name, 22), P_FG, Al::L);
+        let (txt, col) = if busy { ("Working\u{2026}", acc) } else if d.connected { ("Connected", acc) } else { ("Not connected", D_DIM) };
+        f.draw(cv, FontId::Mono, 11.0, r.0 + 52.0, r.1 + 37.0, txt, col, Al::L);
+        let a = bt_act_rect(v);
+        let (label, fill, fg) = if d.connected { ("Disconnect", [255, 255, 255, 22], P_FG) } else { ("Connect", with_alpha(acc, 50), acc) };
+        cv.rrect(a.0, a.1, a.2, a.3, 8.0, if busy { [255, 255, 255, 10] } else { fill });
+        f.draw(cv, FontId::Mono, 11.0, a.0 + a.2 / 2.0, a.1 + a.3 / 2.0, if busy { "\u{2026}" } else { label }, fg, Al::C);
+        draw_bt_button(cv, f, bt_more_rect(v), "\u{E712}", P_FG);
+    }
+    if st.devs.len() > BT_ROWS {
+        let more = st.devs.len() - BT_ROWS;
+        f.draw(cv, FontId::Mono, 10.5, x + w - 12.0, y + h - 8.0, &format!("scroll for {} more", more), D_DIM, Al::R);
+    }
+    if let Some(v) = menu.filter(|&v| v < shown) {
+        let d = &st.devs[scroll + v];
+        let m = bt_menu_rect(v);
+        cv.rrect(m.0, m.1, m.2, m.3, 12.0, [32, 45, 70, 255]);
+        cv.rrect_stroke(m.0, m.1, m.2, m.3, 12.0, 1.0, [255, 255, 255, 40]);
+        let items = [(if d.connected { "Disconnect" } else { "Connect" }, P_FG), ("Rename\u{2026}", P_FG), (if confirm { "Click again to remove" } else { "Remove device" }, [252, 165, 165, 255])];
+        for (k, (label, col)) in items.iter().enumerate() {
+            let r = bt_menu_item_rect(v, k);
+            if k == 2 && confirm {
+                cv.rrect(r.0, r.1, r.2, r.3, 8.0, [239, 68, 68, 40]);
+            }
+            f.draw(cv, FontId::Mono, 12.0, r.0 + 10.0, r.1 + r.3 / 2.0, label, *col, Al::L);
+        }
+    }
+}
+// <<PORTABLE-END>>
+
+// ----------------------------------------------------------------------------
+// BLUETOOTH (Windows side): device list, connect / disconnect / rename / remove, radio switch
+// ----------------------------------------------------------------------------
+static BT: Mutex<BtState> = Mutex::new(BtState { radio: None, devs: Vec::new(), busy: 0, loaded: false });
+static BT_VER: AtomicU32 = AtomicU32::new(0);
+static BT_POLLING: AtomicBool = AtomicBool::new(false);
+static BT_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn bt_open() -> bool {
+    BT_OPEN.load(Ordering::Relaxed)
+}
+
+fn bt_snapshot() -> BtState {
+    match BT.lock() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    }
+}
+
+fn bt_bump() {
+    BT_VER.fetch_add(1, Ordering::Relaxed);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BtDevInfo {
+    size: u32,
+    address: u64,
+    class: u32,
+    connected: i32,
+    remembered: i32,
+    authenticated: i32,
+    last_seen: [u16; 8],
+    last_used: [u16; 8],
+    name: [u16; 248],
+}
+
+#[repr(C)]
+struct BtSearch {
+    size: u32,
+    authenticated: i32,
+    remembered: i32,
+    unknown: i32,
+    connected: i32,
+    inquiry: i32,
+    timeout: u8,
+    radio: isize,
+}
+
+#[repr(C)]
+struct BtGuid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+type FnBtFindFirst = unsafe extern "system" fn(*const BtSearch, *mut BtDevInfo) -> isize;
+type FnBtFindNext = unsafe extern "system" fn(isize, *mut BtDevInfo) -> i32;
+type FnBtFindClose = unsafe extern "system" fn(isize) -> i32;
+type FnBtSetService = unsafe extern "system" fn(isize, *const BtDevInfo, *const BtGuid, u32) -> u32;
+type FnBtRemove = unsafe extern "system" fn(*const u64) -> u32;
+type FnBtUpdate = unsafe extern "system" fn(*const BtDevInfo) -> u32;
+
+struct BtApi {
+    find_first: FnBtFindFirst,
+    find_next: FnBtFindNext,
+    find_close: FnBtFindClose,
+    set_service: FnBtSetService,
+    remove: FnBtRemove,
+    update: FnBtUpdate,
+}
+
+/// bluetoothapis.dll is loaded at run time, so nothing extra is needed at link time.
+fn bt_api() -> Option<&'static BtApi> {
+    static API: OnceLock<Option<BtApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let h = LoadLibraryW(wide("bluetoothapis.dll").as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($n:literal) => {
+                match GetProcAddress(h, concat!($n, "\0").as_ptr()) {
+                    Some(p) => mem::transmute(p),
+                    None => return None,
+                }
+            };
+        }
+        Some(BtApi {
+            find_first: sym!("BluetoothFindFirstDevice"),
+            find_next: sym!("BluetoothFindNextDevice"),
+            find_close: sym!("BluetoothFindDeviceClose"),
+            set_service: sym!("BluetoothSetServiceState"),
+            remove: sym!("BluetoothRemoveDevice"),
+            update: sym!("BluetoothUpdateDeviceRecord"),
+        })
+    })
+    .as_ref()
+}
+
+fn bt_enum_raw() -> Vec<BtDevInfo> {
+    let mut out: Vec<BtDevInfo> = Vec::new();
+    let api = match bt_api() {
+        Some(a) => a,
+        None => return out,
+    };
+    unsafe {
+        let sp = BtSearch { size: mem::size_of::<BtSearch>() as u32, authenticated: 1, remembered: 1, unknown: 0, connected: 1, inquiry: 0, timeout: 0, radio: 0 };
+        let mut info: BtDevInfo = mem::zeroed();
+        info.size = mem::size_of::<BtDevInfo>() as u32;
+        let h = (api.find_first)(&sp, &mut info);
+        if h == 0 {
+            return out;
+        }
+        loop {
+            if !out.iter().any(|d| d.address == info.address) {
+                out.push(info);
+            }
+            info.size = mem::size_of::<BtDevInfo>() as u32;
+            if (api.find_next)(h, &mut info) == 0 {
+                break;
+            }
+        }
+        (api.find_close)(h);
+    }
+    out
+}
+
+fn bt_name_of(i: &BtDevInfo) -> String {
+    let n = i.name.iter().position(|&c| c == 0).unwrap_or(i.name.len());
+    let s = String::from_utf16_lossy(&i.name[..n]);
+    if s.trim().is_empty() {
+        format!("Device {:012X}", i.address)
+    } else {
+        s
+    }
+}
+
+fn bt_dev_from(i: &BtDevInfo) -> BtDev {
+    BtDev { addr: i.address, name: bt_name_of(i), connected: i.connected != 0, audio: (i.class >> 8) & 0x1F == 4 }
+}
+
+fn bt_radio_get() -> Option<bool> {
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+    let radios = Radio::GetRadiosAsync().ok()?.get().ok()?;
+    for r in radios {
+        if r.Kind().ok()? == RadioKind::Bluetooth {
+            return Some(r.State().ok()? == RadioState::On);
+        }
+    }
+    None
+}
+
+fn bt_radio_set(on: bool) -> bool {
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+    let _ = Radio::RequestAccessAsync().ok().and_then(|a| a.get().ok());
+    let radios = match Radio::GetRadiosAsync().ok().and_then(|a| a.get().ok()) {
+        Some(r) => r,
+        None => return false,
+    };
+    for r in radios {
+        if r.Kind().ok() == Some(RadioKind::Bluetooth) {
+            let want = if on { RadioState::On } else { RadioState::Off };
+            return r.SetStateAsync(want).ok().and_then(|a| a.get().ok()).is_some();
+        }
+    }
+    false
+}
+
+/// Re-reads the radio state and the paired devices on a worker thread.
+fn bt_refresh() {
+    if BT_POLLING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let radio = bt_radio_get();
+        let mut devs: Vec<BtDev> = bt_enum_raw().iter().map(bt_dev_from).collect();
+        devs.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let mut changed = false;
+        if let Ok(mut g) = BT.lock() {
+            if g.radio != radio || g.devs != devs || !g.loaded {
+                g.loaded = true;
+                g.radio = radio;
+                g.devs = devs;
+                changed = true;
+            }
+        }
+        if changed {
+            bt_bump();
+        }
+        BT_POLLING.store(false, Ordering::Release);
+    });
+}
+
+fn bt_set_services(info: &BtDevInfo, on: bool) -> bool {
+    let api = match bt_api() {
+        Some(a) => a,
+        None => return false,
+    };
+    let a2dp = BtGuid { d1: 0x110B, d2: 0, d3: 0x1000, d4: [0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB] };
+    let hfp = BtGuid { d1: 0x111E, d2: 0, d3: 0x1000, d4: [0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB] };
+    let mut ok = false;
+    for g in [&a2dp, &hfp] {
+        if unsafe { (api.set_service)(0, info, g, if on { 1 } else { 0 }) } == 0 {
+            ok = true;
+        }
+    }
+    ok
+}
+
+enum BtJob {
+    Radio(bool),
+    Connect(u64),
+    Disconnect(u64),
+    Remove(u64),
+    Rename(u64, String),
+}
+
+fn bt_job(job: BtJob) {
+    let busy = match &job {
+        BtJob::Radio(_) => BT_BUSY_RADIO,
+        BtJob::Connect(a) | BtJob::Disconnect(a) | BtJob::Remove(a) | BtJob::Rename(a, _) => *a,
+    };
+    if let Ok(mut g) = BT.lock() {
+        g.busy = busy;
+    }
+    bt_bump();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let find = |addr: u64| bt_enum_raw().into_iter().find(|d| d.address == addr);
+        let ok = match job {
+            BtJob::Radio(on) => bt_radio_set(on),
+            BtJob::Connect(a) => match find(a) {
+                Some(info) => {
+                    // switching the audio services off and on again makes Windows reconnect the device
+                    let _ = bt_set_services(&info, false);
+                    std::thread::sleep(Duration::from_millis(300));
+                    bt_set_services(&info, true)
+                }
+                None => false,
+            },
+            BtJob::Disconnect(a) => match find(a) {
+                Some(info) => bt_set_services(&info, false),
+                None => false,
+            },
+            BtJob::Remove(a) => match bt_api() {
+                Some(api) => unsafe { (api.remove)(&a) == 0 },
+                None => false,
+            },
+            BtJob::Rename(a, name) => match (find(a), bt_api()) {
+                (Some(mut info), Some(api)) => {
+                    info.name = [0u16; 248];
+                    for (i, c) in name.encode_utf16().take(247).enumerate() {
+                        info.name[i] = c;
+                    }
+                    unsafe { (api.update)(&info) == 0 }
+                }
+                _ => false,
+            },
+        };
+        log(&format!("bluetooth action finished: ok={}", ok));
+        std::thread::sleep(Duration::from_millis(if ok { 1800 } else { 300 }));
+        if let Ok(mut g) = BT.lock() {
+            g.busy = 0;
+        }
+        bt_bump();
+        BT_POLLING.store(false, Ordering::Release);
+        bt_refresh();
+    });
+}
+
+/// Asks for a new device name in a small Windows input box, then renames.
+fn bt_prompt_rename(addr: u64, old: String) {
+    use std::os::windows::process::CommandExt;
+    std::thread::spawn(move || {
+        unsafe {
+            AllowSetForegroundWindow(u32::MAX);
+        }
+        let script = "Add-Type -AssemblyName Microsoft.VisualBasic; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; [Microsoft.VisualBasic.Interaction]::InputBox('New name for this Bluetooth device:', 'Rename device', $env:BT_OLD)";
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]).env("BT_OLD", &old).creation_flags(0x0800_0000).output();
+        if let Ok(o) = out {
+            let name = String::from_utf8_lossy(&o.stdout).trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').to_string();
+            if !name.is_empty() && name != old {
+                bt_job(BtJob::Rename(addr, name));
+            }
+        }
+    });
+}
+
+fn bt_open_windows_settings() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").arg("ms-settings:bluetooth").creation_flags(0x0800_0000).spawn();
+}
+
 // ----------------------------------------------------------------------------
 // LOGGING / ERRORS
 // ----------------------------------------------------------------------------
@@ -3247,6 +3755,10 @@ struct DashModel {
     ring: RingCfg,
     settings: Settings,
     win_accent: Rgba,
+    bt: BtState,
+    bt_menu: Option<usize>,
+    bt_scroll: usize,
+    bt_confirm: bool,
 }
 
 /// Clickable area of the media progress bar (logical px), taller than the bar itself.
@@ -3326,6 +3838,7 @@ fn draw_profile(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets) {
         up_y = 317.0;
     }
     f.draw(cv, FontId::Mono, 12.0, cx, up_y, &m.uptime, P_FG, Al::C);
+    draw_bt_chip(cv, f, &m.bt, acc);
 
     // clock "03 : 15 PM"
     let hh = (m.now.h + 11) % 12 + 1;
@@ -3483,6 +3996,7 @@ fn draw_media_static(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, big: bool) {
 /// (x, y, size) of the visualizer ring for a tab, if that tab shows one.
 fn ring_rect(tab: usize) -> Option<(f32, f32, f32)> {
     match tab {
+        0 if bt_open() => None,
         0 => {
             let l = media_layout(false);
             Some((l.art_x, l.art_y, l.art))
@@ -3630,6 +4144,7 @@ fn draw_workspaces(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets
 /// Widgets shown on a tab: (animation index, logical bounding box).
 fn widget_slots(tab: usize) -> &'static [(usize, (f32, f32, f32, f32))] {
     match tab {
+        0 if bt_open() => &[(0, (17.0, 67.0, 232.0, 396.0)), (1, (261.0, 67.0, 482.0, 396.0))],
         0 => &[
             (0, (17.0, 67.0, 232.0, 396.0)),
             (1, (261.0, 67.0, 482.0, 156.0)),
@@ -3646,6 +4161,7 @@ fn draw_widget(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, a: &DashAssets, id
     let acc = m.accent;
     match (m.tab, idx) {
         (0, 0) => draw_profile(cv, f, m, a),
+        (0, 1) if bt_open() => draw_bt_panel(cv, f, &m.bt, m.bt_menu, m.bt_scroll, m.bt_confirm, acc),
         (0, 1) => draw_media_static(cv, f, m, false),
         (0, 2) => draw_calendar(cv, f, m),
         (0, 3) => draw_weather(cv, f, m),
@@ -3910,6 +4426,11 @@ struct PanelWin {
     preview_idx: Option<usize>,
     media_sig: (String, String, bool, usize),
     weather_sig: (u32, bool),
+    bt_menu: Option<usize>,
+    bt_scroll: usize,
+    bt_confirm: bool,
+    bt_ver: u32,
+    bt_poll_at: Option<Instant>,
     tick_n: u32,
     seek_drag: bool,
     seek_frac: f32,
@@ -4977,6 +5498,10 @@ impl App {
             ring: self.ring_cfg(),
             settings: self.settings.clone(),
             win_accent: self.win_accent,
+            bt: bt_snapshot(),
+            bt_menu: self.panel.bt_menu,
+            bt_scroll: self.panel.bt_scroll,
+            bt_confirm: self.panel.bt_confirm,
         }
     }
 
@@ -5084,6 +5609,11 @@ impl App {
         }
         let n = local_now();
         self.panel.tab = 0;
+        BT_OPEN.store(false, Ordering::Relaxed);
+        self.panel.bt_menu = None;
+        self.panel.bt_scroll = 0;
+        self.panel.bt_confirm = false;
+        self.panel.bt_poll_at = None;
         self.panel.cal_y = n.y;
         self.panel.cal_m = n.mo;
         self.panel.scroll = 0.0;
@@ -5292,6 +5822,18 @@ impl App {
                 }
             }
         }
+        if self.panel.tab == 0 {
+            let v = BT_VER.load(Ordering::Relaxed);
+            if v != self.panel.bt_ver {
+                self.panel.bt_ver = v;
+                redraw = true;
+            }
+            let every = Duration::from_secs(if bt_open() { 4 } else { 15 });
+            if self.panel.bt_poll_at.map_or(true, |t| t.elapsed() > every) {
+                self.panel.bt_poll_at = Some(Instant::now());
+                bt_refresh();
+            }
+        }
         if self.panel.tab == 2 && self.panel.tick_n % 20 == 0 && self.refresh_windows() {
             redraw = true;
         }
@@ -5369,6 +5911,8 @@ impl App {
             return;
         }
         self.panel.tab = tab;
+        BT_OPEN.store(false, Ordering::Relaxed);
+        self.panel.bt_menu = None;
         self.panel.win_hover = None;
         self.panel.btn_hover = 0;
         self.panel.pending = None;
@@ -5422,6 +5966,10 @@ impl App {
         } else if y < TABS_BOTTOM {
             let tab = (((x - 1.0) / ((PANEL_W - 2.0) / 4.0)) as i32).clamp(0, 3) as usize;
             self.set_tab(tab);
+        } else if self.panel.tab == 0 && bt_open() {
+            self.bt_down(x, y);
+        } else if self.panel.tab == 0 && in_rect(bt_chip_rect(), x, y) {
+            self.bt_chip_down(x, y);
         } else if self.panel.tab <= 1 {
             let pr = dash_prog_rect(self.panel.tab == 1);
             if in_rect(pr, x, y) {
@@ -5484,6 +6032,7 @@ impl App {
             return;
         }
         match self.panel.tab {
+            0 if bt_open() => {}
             0 | 1 => {
                 let l = media_layout(self.panel.tab == 1);
                 let mut hv = 0;
@@ -5536,6 +6085,16 @@ impl App {
     }
 
     fn panel_wheel(&mut self, delta: f32) {
+        if self.panel.tab == 0 && bt_open() {
+            let max = bt_snapshot().devs.len().saturating_sub(BT_ROWS);
+            let ns = if delta > 0.0 { self.panel.bt_scroll.saturating_sub(1) } else { (self.panel.bt_scroll + 1).min(max) };
+            if ns != self.panel.bt_scroll {
+                self.panel.bt_scroll = ns;
+                self.panel.bt_menu = None;
+                self.bt_redraw();
+            }
+            return;
+        }
         if self.panel.tab == 2 {
             let ms = max_scroll(self.panel.wins.len());
             let ns = (self.panel.scroll - delta / 120.0 * 48.0).clamp(0.0, ms);
@@ -5932,6 +6491,118 @@ impl App {
         }
     }
 
+    fn bt_redraw(&mut self) {
+        self.render_panel_full();
+        self.panel_present();
+    }
+
+    /// Opens or closes the full Bluetooth view (the widgets slide in again).
+    fn bt_set_view(&mut self, open: bool) {
+        BT_OPEN.store(open, Ordering::Relaxed);
+        self.panel.bt_menu = None;
+        self.panel.bt_scroll = 0;
+        self.panel.bt_confirm = false;
+        if open {
+            bt_refresh();
+        }
+        self.panel.opened_at = Instant::now();
+        self.panel.intro_done = false;
+        self.bt_redraw();
+    }
+
+    fn bt_toggle_radio(&mut self) {
+        let st = bt_snapshot();
+        if let Some(on) = st.radio {
+            if st.busy == 0 {
+                bt_job(BtJob::Radio(!on));
+            }
+        }
+        self.bt_redraw();
+    }
+
+    fn bt_chip_down(&mut self, x: f32, y: f32) {
+        if in_rect(bt_chip_toggle_rect(), x, y) {
+            self.bt_toggle_radio();
+        } else {
+            self.bt_set_view(true);
+        }
+    }
+
+    fn bt_down(&mut self, x: f32, y: f32) {
+        let st = bt_snapshot();
+        let scroll = self.panel.bt_scroll;
+        let shown = st.devs.len().saturating_sub(scroll).min(BT_ROWS);
+        let was = self.panel.bt_menu;
+        // the dropdown floats above the rows, so it gets the click first
+        if let Some(v) = was.filter(|&v| v < shown) {
+            let d = st.devs[scroll + v].clone();
+            for k in 0..3 {
+                if !in_rect(bt_menu_item_rect(v, k), x, y) {
+                    continue;
+                }
+                match k {
+                    0 => {
+                        if st.busy == 0 {
+                            bt_job(if d.connected { BtJob::Disconnect(d.addr) } else { BtJob::Connect(d.addr) });
+                        }
+                        self.panel.bt_menu = None;
+                    }
+                    1 => {
+                        self.panel.bt_menu = None;
+                        bt_prompt_rename(d.addr, d.name.clone());
+                        self.close_panel(); // the input box opens on top of everything
+                        return;
+                    }
+                    _ => {
+                        if self.panel.bt_confirm {
+                            if st.busy == 0 {
+                                bt_job(BtJob::Remove(d.addr));
+                            }
+                            self.panel.bt_menu = None;
+                            self.panel.bt_confirm = false;
+                        } else {
+                            self.panel.bt_confirm = true;
+                        }
+                    }
+                }
+                self.bt_redraw();
+                return;
+            }
+            if in_rect(bt_menu_rect(v), x, y) {
+                return;
+            }
+        }
+        self.panel.bt_menu = None;
+        self.panel.bt_confirm = false;
+        if in_rect(bt_back_rect(), x, y) {
+            self.bt_set_view(false);
+            return;
+        }
+        if in_rect(bt_refresh_rect(), x, y) {
+            bt_refresh();
+        } else if in_rect(bt_gear_rect(), x, y) {
+            bt_open_windows_settings();
+        } else if in_rect(bt_toggle_rect(), x, y) {
+            self.bt_toggle_radio();
+            return;
+        } else if st.radio == Some(true) {
+            for v in 0..shown {
+                let d = &st.devs[scroll + v];
+                if in_rect(bt_act_rect(v), x, y) {
+                    if st.busy == 0 {
+                        bt_job(if d.connected { BtJob::Disconnect(d.addr) } else { BtJob::Connect(d.addr) });
+                    }
+                    break;
+                }
+                if in_rect(bt_more_rect(v), x, y) || in_rect(bt_row_rect(v), x, y) {
+                    self.panel.bt_menu = if was == Some(v) { None } else { Some(v) };
+                    break;
+                }
+            }
+        }
+        self.bt_redraw();
+    }
+
     fn settings_down(&mut self, x: f32, y: f32) {
         if in_rect(set_reset_rect(), x, y) {
             log("settings reset to defaults");
@@ -6212,6 +6883,11 @@ fn build_app() -> Result<App, String> {
                 preview_idx: None,
                 media_sig: (String::new(), String::new(), false, 0),
                 weather_sig: (0, false),
+                bt_menu: None,
+                bt_scroll: 0,
+                bt_confirm: false,
+                bt_ver: 0,
+                bt_poll_at: None,
                 tick_n: 0,
                 seek_drag: false,
                 seek_frac: 0.0,
