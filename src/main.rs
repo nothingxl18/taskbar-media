@@ -148,7 +148,7 @@ static THEMES: [(&str, Rgba, Rgba); 7] = [
     ("Mono", [226, 232, 240, 255], [148, 163, 184, 255]),
 ];
 
-const NSET: usize = 20;
+const NSET: usize = 21;
 const S_THEME: usize = 0;
 const S_RGB: usize = 1;
 const S_RGB_SPEED: usize = 2;
@@ -169,9 +169,10 @@ const S_TILT: usize = 16;
 const S_PILL_ON: usize = 17;
 const S_FPS: usize = 18;
 const S_STARTUP: usize = 19;
+const S_ADAPT: usize = 20;
 const S_KEYS: [&str; NSET] =
-    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length", "tilt", "pill_on", "fps", "startup"];
-const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100, 50, 1, 0, 0];
+    ["theme", "rgb", "rgb_speed", "level_mode", "sensitivity", "smoothness", "punch", "pill_style", "pill_peaks", "pill_height", "pill_hide", "ring_style", "ring_bars", "ring_glow", "ring_peaks", "ring_length", "tilt", "pill_on", "fps", "startup", "adaptive_bg"];
+const S_DEFAULT: [i32; NSET] = [0, 0, 4, 2, 55, 75, 55, 0, 1, 15, 5, 0, 1, 1, 1, 100, 50, 1, 0, 0, 1];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -187,7 +188,7 @@ struct Ctl {
     unit: &'static str,
 }
 
-static CTLS: [Ctl; 19] = [
+static CTLS: [Ctl; 20] = [
     Ctl { id: S_GAIN, label: "Level mode", kind: Kind::Choice(&["Auto", "Absolute", "Balanced"]), unit: "" },
     Ctl { id: S_SENS, label: "Sensitivity", kind: Kind::Slider { min: 20, max: 100, step: 5 }, unit: "%" },
     Ctl { id: S_SMOOTH, label: "Smoothness", kind: Kind::Slider { min: 0, max: 95, step: 5 }, unit: "%" },
@@ -196,6 +197,7 @@ static CTLS: [Ctl; 19] = [
     Ctl { id: S_FPS, label: "Frame rate", kind: Kind::Choice(&["60 fps", "30 fps"]), unit: "" },
     Ctl { id: S_STARTUP, label: "Start with Windows", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_RGB, label: "RGB visualizers", kind: Kind::Toggle, unit: "" },
+    Ctl { id: S_ADAPT, label: "Adaptive background", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_RGB_SPEED, label: "RGB speed", kind: Kind::Slider { min: 1, max: 10, step: 1 }, unit: "" },
     Ctl { id: S_PILL_ON, label: "Show pill", kind: Kind::Toggle, unit: "" },
     Ctl { id: S_PILL_STYLE, label: "Bar style", kind: Kind::Choice(&["Bars", "Mirror"]), unit: "" },
@@ -473,7 +475,7 @@ fn ctl_index(id: usize) -> usize {
 fn settings_rows() -> Vec<SRow> {
     let sections: [(usize, &'static str, &'static [usize]); 5] = [
         (0, "SOUND RESPONSE", &[S_GAIN, S_SENS, S_TILT, S_SMOOTH, S_PUNCH]),
-        (0, "COLORS", &[S_RGB, S_RGB_SPEED]),
+        (0, "COLORS", &[S_RGB, S_RGB_SPEED, S_ADAPT]),
         (0, "GENERAL", &[S_FPS, S_STARTUP]),
         (1, "TASKBAR PILL", &[S_PILL_ON, S_PILL_STYLE, S_PILL_PEAKS, S_PILL_H, S_PILL_HIDE]),
         (1, "DASHBOARD RING", &[S_RING_STYLE, S_RING_BARS, S_RING_GLOW, S_RING_PEAKS, S_RING_LEN]),
@@ -576,6 +578,493 @@ fn draw_settings(cv: &mut Canvas, f: &mut Fonts, st: &Settings, acc: Rgba, win: 
     }
 }
 // <<PORTABLE-END>>
+
+// <<PORTABLE-BEGIN adapt>>
+// ---- adaptive media background: colours from the album art ----
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } / 6.0;
+    (h, if mx <= 1e-6 { 0.0 } else { d / mx }, mx)
+}
+
+/// Two accent colours for a cover image (straight RGBA): the most dominant vivid hue, and a second,
+/// clearly different one when the cover has it. Colours are lifted so they glow on a dark card.
+fn art_palette(rgba: &[u8], w: u32, h: u32) -> Option<[Rgba; 2]> {
+    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let step = ((w.max(h) / 40).max(1)) as usize;
+    let mut bins = [[0.0f32; 4]; 12]; // weight, r, g, b
+    let mut avg = [0.0f32; 3];
+    let mut n = 0.0f32;
+    for y in (0..h as usize).step_by(step) {
+        for x in (0..w as usize).step_by(step) {
+            let i = (y * w as usize + x) * 4;
+            if rgba[i + 3] < 128 {
+                continue;
+            }
+            let (r, g, b) = (rgba[i] as f32 / 255.0, rgba[i + 1] as f32 / 255.0, rgba[i + 2] as f32 / 255.0);
+            let (hh, s, v) = rgb_to_hsv(r, g, b);
+            avg[0] += r;
+            avg[1] += g;
+            avg[2] += b;
+            n += 1.0;
+            let wt = s * s * v;
+            let bi = ((hh * 12.0) as usize).min(11);
+            bins[bi][0] += wt;
+            bins[bi][1] += r * wt;
+            bins[bi][2] += g * wt;
+            bins[bi][3] += b * wt;
+        }
+    }
+    if n < 1.0 {
+        return None;
+    }
+    let total: f32 = bins.iter().map(|b| b[0]).sum();
+    let lift = |r: f32, g: f32, b: f32| -> Rgba {
+        let (h, s, v) = rgb_to_hsv(r, g, b);
+        hsv(h, s.clamp(0.45, 0.95), v.clamp(0.6, 0.95))
+    };
+    if total < 0.5 {
+        // (almost) grey cover: a soft, cool tint from its brightness
+        let l = (avg[0] + avg[1] + avg[2]) / (3.0 * n);
+        let c = hsv(0.6, 0.22, 0.5 + 0.25 * l);
+        return Some([c, c]);
+    }
+    let mut order: Vec<usize> = (0..12).filter(|&i| bins[i][0] > 0.0).collect();
+    order.sort_by(|&a, &b| bins[b][0].partial_cmp(&bins[a][0]).unwrap_or(std::cmp::Ordering::Equal));
+    let first = order[0];
+    let col = |i: usize| lift(bins[i][1] / bins[i][0], bins[i][2] / bins[i][0], bins[i][3] / bins[i][0]);
+    let c1 = col(first);
+    let second = order.iter().skip(1).copied().find(|&i| {
+        let d = (i as i32 - first as i32).rem_euclid(12);
+        d.min(12 - d) >= 2 && bins[i][0] >= bins[first][0] * 0.2
+    });
+    let c2 = match second {
+        Some(i) => col(i),
+        None => {
+            let (h, s, v) = rgb_to_hsv(c1[0] as f32 / 255.0, c1[1] as f32 / 255.0, c1[2] as f32 / 255.0);
+            hsv(h + 0.05, s, v)
+        }
+    };
+    Some([c1, c2])
+}
+
+/// Soft colour glows behind a media card, clipped to its rounded shape.
+fn draw_adaptive_bg(cv: &mut Canvas, card: (f32, f32, f32, f32), r: f32, art_c: (f32, f32), cols: &[Rgba; 2]) {
+    let (x, y, w, h) = card;
+    cv.glow(card, r, art_c.0, art_c.1, h * 0.95, cols[0], 0.50);
+    cv.glow(card, r, x + w * 0.92, y + h * 0.95, w * 0.55, cols[1], 0.30);
+    cv.glow(card, r, x + w * 0.72, y + h * 0.02, w * 0.38, cols[0], 0.16);
+}
+// <<PORTABLE-END>>
+
+// <<PORTABLE-BEGIN lyrics>>
+// ---- lyrics: LRC parsing, title clean-up, drawing ----
+#[derive(Clone)]
+struct LyLine {
+    t: f64, // seconds; -1 for plain (unsynced) lyrics
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LyStatus {
+    Idle,
+    Loading,
+    Synced,
+    Plain,
+    NotFound,
+    Failed,
+}
+
+fn ly_parse_ts(tag: &str) -> Option<f64> {
+    let (m, s) = tag.split_once(':')?;
+    let m: f64 = m.trim().parse().ok()?;
+    let s: f64 = s.trim().parse().ok()?;
+    Some(m * 60.0 + s)
+}
+
+/// "[01:23.45] some words" lines (a line may carry several time stamps); tags like [ar:..] are skipped.
+fn parse_lrc(src: &str) -> Vec<LyLine> {
+    let mut out: Vec<LyLine> = Vec::new();
+    for raw in src.lines() {
+        let mut rest = raw.trim();
+        let mut times: Vec<f64> = Vec::new();
+        while rest.starts_with('[') {
+            match rest.find(']') {
+                Some(end) => match ly_parse_ts(&rest[1..end]) {
+                    Some(t) => {
+                        times.push(t);
+                        rest = rest[end + 1..].trim_start();
+                    }
+                    None => break,
+                },
+                None => break,
+            }
+        }
+        let text = rest.trim().to_string();
+        for t in times {
+            out.push(LyLine { t, text: text.clone() });
+        }
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+const LY_NOISE: [&str; 18] = ["feat", "ft", "remaster", "official", "video", "audio", "lyric", "live", "version", "explicit", "mono", "stereo", "visuali", "hd", "hq", "mv", "edit", "soundtrack"];
+
+fn ly_noisy(s: &str) -> bool {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && LY_NOISE.iter().any(|k| w.starts_with(k)))
+}
+
+/// Drops "(feat. X)", "[Official Video]", " - Remastered 2011" and similar from a title.
+fn ly_clean_title(t: &str) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '(' || c == '[' {
+            let close = if c == '(' { ')' } else { ']' };
+            if let Some(j) = chars[i + 1..].iter().position(|&x| x == close) {
+                let inner: String = chars[i + 1..i + 1 + j].iter().collect();
+                if ly_noisy(&inner) {
+                    i += j + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let mut s = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(p) = s.find(" - ") {
+        if ly_noisy(&s[p + 3..]) {
+            s.truncate(p);
+        }
+    }
+    s.trim().to_string()
+}
+
+/// The artist as given, then just the first one of "A, B & C".
+fn ly_artists(a: &str) -> Vec<String> {
+    let base = a.trim().trim_end_matches(" - Topic").trim().to_string();
+    let mut v: Vec<String> = Vec::new();
+    if !base.is_empty() {
+        v.push(base.clone());
+        let first = base.split(|c| c == ',' || c == '&' || c == ';').next().unwrap_or("").trim().to_string();
+        let first = first.split(" feat").next().unwrap_or("").trim().to_string();
+        if !first.is_empty() && first != base {
+            v.push(first);
+        }
+    }
+    v
+}
+
+fn url_enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{:02X}", b));
+        }
+    }
+    o
+}
+
+/// Greedy word wrap to at most two lines (the second one is shortened if needed).
+fn ly_wrap(f: &Fonts, s: f32, id: FontId, size: f32, text: &str, max_w: f32) -> Vec<String> {
+    if f.width(s, id, size, text) <= max_w {
+        return vec![text.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{} {}", cur, word) };
+        if cur.is_empty() || f.width(s, id, size, &cand) <= max_w {
+            cur = cand;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.len() > 2 {
+        let rest = out[1..].join(" ");
+        out.truncate(1);
+        out.push(rest);
+    }
+    out.into_iter().map(|l| f.elide(s, id, size, &l, max_w)).collect()
+}
+
+const LY_PITCH: f32 = 46.0;
+
+/// The lyric lines around `scroll` (a fractional line index); the line nearest the middle is the bright one.
+fn draw_lyrics(cv: &mut Canvas, f: &mut Fonts, region: (f32, f32, f32, f32), status: LyStatus, lines: &[LyLine], scroll: f32, acc: Rgba) {
+    let (x, y, w, h) = region;
+    cv.set_clip(x, y, w, h);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let msg = match status {
+        LyStatus::Idle => Some("Play a song to see its lyrics"),
+        LyStatus::Loading => Some("Looking for lyrics\u{2026}"),
+        LyStatus::NotFound => Some("No lyrics found for this song"),
+        LyStatus::Failed => Some("Couldn't reach the lyrics service"),
+        _ => None,
+    };
+    if let Some(m) = msg {
+        f.draw(cv, FontId::Mono, 13.0, cx, cy, m, D_DIM, Al::C);
+        cv.clear_clip();
+        return;
+    }
+    let n = lines.len() as i32;
+    let synced = status == LyStatus::Synced;
+    let first = (scroll.floor() as i32 - 4).max(0);
+    let last = (scroll.ceil() as i32 + 4).min(n - 1);
+    for i in first..=last {
+        let d = i as f32 - scroll;
+        let yc = cy + d * LY_PITCH;
+        if yc < y - 30.0 || yc > y + h + 30.0 {
+            continue;
+        }
+        let k = if synced { (1.0 - d.abs()).clamp(0.0, 1.0) } else { 0.0 };
+        let size = 15.0 + 3.0 * k;
+        let id = if k > 0.5 { FontId::MonoB } else { FontId::Mono };
+        let fade = (1.0 - d.abs() * 0.2).clamp(0.1, 1.0);
+        let alpha = if synced { 255.0 * (0.42 * fade + 0.58 * k) } else { 215.0 * fade };
+        let col = with_alpha(mix(P_FG, P_WHITE, k), alpha as u8);
+        let text = lines[i as usize].text.trim();
+        let text = if text.is_empty() { "\u{b7}  \u{b7}  \u{b7}" } else { text };
+        let subs = ly_wrap(f, cv.s, id, size, text, w - 10.0);
+        let nsub = subs.len() as f32;
+        for (j, sub) in subs.iter().enumerate() {
+            f.draw(cv, id, size, cx, yc + (j as f32 - (nsub - 1.0) / 2.0) * (size + 5.0), sub, col, Al::C);
+        }
+    }
+    let _ = acc;
+    cv.clear_clip();
+}
+// <<PORTABLE-END>>
+
+// ----------------------------------------------------------------------------
+// LYRICS (Windows side): LRCLIB lookups, cache and state shared with the dashboard
+// ----------------------------------------------------------------------------
+struct LyState {
+    key: String,
+    status: LyStatus,
+    lines: Arc<Vec<LyLine>>,
+}
+
+static LY_ON: AtomicBool = AtomicBool::new(false);
+static LY_VER: AtomicU32 = AtomicU32::new(0);
+
+fn ly_on() -> bool {
+    LY_ON.load(Ordering::Relaxed)
+}
+
+fn ly_state() -> &'static Mutex<LyState> {
+    static S: OnceLock<Mutex<LyState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(LyState { key: String::new(), status: LyStatus::Idle, lines: Arc::new(Vec::new()) }))
+}
+
+fn ly_cache() -> &'static Mutex<HashMap<String, (LyStatus, Arc<Vec<LyLine>>)>> {
+    static C: OnceLock<Mutex<HashMap<String, (LyStatus, Arc<Vec<LyLine>>)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ly_snapshot() -> (LyStatus, Arc<Vec<LyLine>>) {
+    match ly_state().lock() {
+        Ok(g) => (g.status, g.lines.clone()),
+        Err(e) => {
+            let g = e.into_inner();
+            (g.status, g.lines.clone())
+        }
+    }
+}
+
+/// Forgets what is shown so the next look-up starts fresh (used when the Lyrics button is switched on).
+fn ly_reset() {
+    if let Ok(mut g) = ly_state().lock() {
+        g.key.clear();
+        g.status = LyStatus::Idle;
+        g.lines = Arc::new(Vec::new());
+    }
+    LY_VER.fetch_add(1, Ordering::Relaxed);
+}
+
+fn ly_get_json(agent: &ureq::Agent, url: &str) -> Result<Option<serde_json::Value>, String> {
+    match agent.get(url).set("User-Agent", "taskbar_media (personal desktop widget)").timeout(Duration::from_secs(8)).call() {
+        Ok(r) => r.into_json::<serde_json::Value>().map(Some).map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(_, _)) => Ok(None), // 404: not in the database
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn ly_from_json(v: &serde_json::Value) -> Option<(LyStatus, Vec<LyLine>)> {
+    if let Some(s) = v["syncedLyrics"].as_str() {
+        let l = parse_lrc(s);
+        if !l.is_empty() {
+            return Some((LyStatus::Synced, l));
+        }
+    }
+    if let Some(s) = v["plainLyrics"].as_str() {
+        let l: Vec<LyLine> = s.lines().map(|t| LyLine { t: -1.0, text: t.trim().to_string() }).collect();
+        if l.iter().any(|x| !x.text.is_empty()) {
+            return Some((LyStatus::Plain, l));
+        }
+    }
+    None
+}
+
+/// Best entry of a search result: synced beats plain, and the length must be close to the song's.
+fn ly_pick(arr: &serde_json::Value, dur: f64) -> Option<(LyStatus, Vec<LyLine>)> {
+    let list = arr.as_array()?;
+    let mut best: Option<(f64, (LyStatus, Vec<LyLine>))> = None;
+    for e in list {
+        if let Some(r) = ly_from_json(e) {
+            let d = e["duration"].as_f64().unwrap_or(0.0);
+            let diff = if dur > 0.0 && d > 0.0 { (d - dur).abs() } else { 0.0 };
+            if dur > 0.0 && diff > 8.0 {
+                continue;
+            }
+            let score = diff + if r.0 == LyStatus::Plain { 100.0 } else { 0.0 };
+            if best.as_ref().map_or(true, |b| score < b.0) {
+                best = Some((score, r));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+fn ly_fetch(title: &str, artist: &str, dur: f64) -> Result<(LyStatus, Vec<LyLine>), String> {
+    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).build();
+    let t = ly_clean_title(title);
+    let artists = ly_artists(artist);
+    let mut pairs: Vec<(String, String)> = artists.iter().map(|a| (t.clone(), a.clone())).collect();
+    if let Some((lhs, rhs)) = t.split_once(" - ") {
+        // YouTube style "Artist - Title"
+        pairs.push((rhs.trim().to_string(), lhs.trim().to_string()));
+    }
+    let d = dur.round() as i64;
+    for (tt, aa) in pairs.iter() {
+        let mut url = format!("https://lrclib.net/api/get?track_name={}&artist_name={}", url_enc(tt), url_enc(aa));
+        if d > 0 {
+            url.push_str(&format!("&duration={}", d));
+        }
+        if let Some(v) = ly_get_json(&agent, &url)? {
+            if let Some(r) = ly_from_json(&v) {
+                return Ok(r);
+            }
+        }
+        let url = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", url_enc(tt), url_enc(aa));
+        if let Some(v) = ly_get_json(&agent, &url)? {
+            if let Some(r) = ly_pick(&v, dur) {
+                return Ok(r);
+            }
+        }
+    }
+    let q = format!("{} {}", t, artists.first().cloned().unwrap_or_default());
+    let url = format!("https://lrclib.net/api/search?q={}", url_enc(q.trim()));
+    if let Some(v) = ly_get_json(&agent, &url)? {
+        if let Some(r) = ly_pick(&v, dur) {
+            return Ok(r);
+        }
+    }
+    Ok((LyStatus::NotFound, Vec::new()))
+}
+
+/// Makes sure lyrics for the current song are loaded or being fetched.
+fn ly_ensure(st: &MediaState) {
+    let key = if st.title.is_empty() { String::new() } else { format!("{}\u{1}{}\u{1}{}", st.title, st.artist, st.duration.round() as i64) };
+    if let Ok(g) = ly_state().lock() {
+        if g.key == key && !key.is_empty() {
+            return;
+        }
+        if key.is_empty() && g.status == LyStatus::Idle {
+            return;
+        }
+    }
+    let cached = ly_cache().lock().ok().and_then(|c| c.get(&key).cloned());
+    if key.is_empty() || cached.is_some() {
+        if let Ok(mut g) = ly_state().lock() {
+            g.key = key;
+            match cached {
+                Some((s, l)) => {
+                    g.status = s;
+                    g.lines = l;
+                }
+                None => {
+                    g.status = LyStatus::Idle;
+                    g.lines = Arc::new(Vec::new());
+                }
+            }
+        }
+        LY_VER.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Ok(mut g) = ly_state().lock() {
+        g.key = key.clone();
+        g.status = LyStatus::Loading;
+        g.lines = Arc::new(Vec::new());
+    }
+    LY_VER.fetch_add(1, Ordering::Relaxed);
+    let (title, artist, dur) = (st.title.clone(), st.artist.clone(), st.duration);
+    std::thread::spawn(move || {
+        let (status, lines) = match ly_fetch(&title, &artist, dur) {
+            Ok(r) => r,
+            Err(e) => {
+                log(&format!("lyrics lookup failed: {}", e));
+                (LyStatus::Failed, Vec::new())
+            }
+        };
+        let lines = Arc::new(lines);
+        if status != LyStatus::Failed {
+            if let Ok(mut c) = ly_cache().lock() {
+                if c.len() > 40 {
+                    c.clear();
+                }
+                c.insert(key.clone(), (status, lines.clone()));
+            }
+        }
+        if let Ok(mut g) = ly_state().lock() {
+            if g.key == key {
+                g.status = status;
+                g.lines = lines;
+            }
+        }
+        LY_VER.fetch_add(1, Ordering::Relaxed);
+    });
+}
+
+/// "Lyrics" button (dashboard coordinates): top-right of the media card.
+fn ly_btn_rect(big: bool) -> (f32, f32, f32, f32) {
+    let l = media_layout(big);
+    if big {
+        (l.card.0 + l.card.2 - 24.0 - 76.0, l.card.1 + 16.0, 76.0, 26.0)
+    } else {
+        (l.card.0 + l.card.2 - 14.0 - 70.0, l.card.1 + 12.0, 70.0, 24.0)
+    }
+}
+
+/// Where the lyric lines are drawn on the Media tab while lyrics are on.
+fn ly_region() -> (f32, f32, f32, f32) {
+    let l = media_layout(true);
+    let top = l.card.1 + 84.0;
+    (l.tx - 6.0, top, l.tw + 12.0, l.btn_y - 14.0 - top)
+}
 
 // <<PORTABLE-BEGIN bt>>
 // ---- Bluetooth: data model and drawing (the Windows calls are further down) ----
@@ -1818,6 +2307,22 @@ impl Canvas {
         let (cx, cy) = (cx + self.ox, cy + self.oy);
         if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, r * s) {
             self.fill(&p, c);
+        }
+    }
+
+    /// Soft radial glow of colour `c`, fading to nothing at radius `rad`, painted inside a rounded card.
+    fn glow(&mut self, card: (f32, f32, f32, f32), r: f32, cx: f32, cy: f32, rad: f32, c: Rgba, strength: f32) {
+        let s = self.s;
+        let (ox, oy) = (self.ox, self.oy);
+        let a = (c[3] as f32 * strength * self.alpha).round().clamp(0.0, 255.0) as u8;
+        let p0 = tiny_skia::Point::from_xy((cx + ox) * s, (cy + oy) * s);
+        let stops = vec![tiny_skia::GradientStop::new(0.0, Color::from_rgba8(c[0], c[1], c[2], a)), tiny_skia::GradientStop::new(1.0, Color::from_rgba8(c[0], c[1], c[2], 0))];
+        let shader = tiny_skia::RadialGradient::new(p0, p0, rad * s, stops, tiny_skia::SpreadMode::Pad, Transform::identity());
+        if let (Some(shader), Some(path)) = (shader, rrect_path((card.0 + ox) * s, (card.1 + oy) * s, card.2 * s, card.3 * s, r * s)) {
+            let mut pt = Paint::default();
+            pt.shader = shader;
+            pt.anti_alias = true;
+            self.pm.fill_path(&path, &pt, FillRule::Winding, Transform::identity(), self.mask.as_ref());
         }
     }
 
@@ -3661,6 +4166,7 @@ struct MediaLayout {
     art: f32,
     tx: f32,
     tw: f32,
+    tw_text: f32, // width available to the title / artist (the Lyrics button takes some)
     title_px: f32,
     artist_px: f32,
     source_px: f32,
@@ -3674,6 +4180,23 @@ struct MediaLayout {
 }
 
 fn media_layout(big: bool) -> MediaLayout {
+    let mut l = media_layout_base(big);
+    if big && ly_on() {
+        // lyrics mode: title and artist move up, the lyrics take the middle, the controls sit at the bottom
+        let c = l.card;
+        l.y_title = c.1 + 34.0;
+        l.title_px = 22.0;
+        l.y_artist = c.1 + 60.0;
+        l.artist_px = 15.0;
+        l.y_source = -200.0;
+        l.tw_text = 262.0;
+        l.y_prog = c.1 + c.3 - 26.0;
+        l.btn_y = l.y_prog - 17.0 - l.btn;
+    }
+    l
+}
+
+fn media_layout_base(big: bool) -> MediaLayout {
     if !big {
         let card = (261.0, 67.0, 482.0, 156.0);
         let top = card.1 + 12.0;
@@ -3685,6 +4208,7 @@ fn media_layout(big: bool) -> MediaLayout {
             art: 132.0,
             tx: card.0 + 12.0 + 132.0 + 18.0,
             tw: 308.0,
+            tw_text: 232.0,
             title_px: 17.0,
             artist_px: 14.0,
             source_px: 11.0,
@@ -3707,6 +4231,7 @@ fn media_layout(big: bool) -> MediaLayout {
             art: 300.0,
             tx: card.0 + 24.0 + 300.0 + 30.0,
             tw: 348.0,
+            tw_text: 348.0,
             title_px: 24.0,
             artist_px: 16.0,
             source_px: 13.0,
@@ -3760,6 +4285,7 @@ struct DashModel {
     bt_menu: Option<usize>,
     bt_scroll: usize,
     bt_confirm: bool,
+    bg: [Rgba; 2],
 }
 
 /// Clickable area of the media progress bar (logical px), taller than the bar itself.
@@ -3945,18 +4471,26 @@ fn draw_weather(cv: &mut Canvas, f: &mut Fonts, m: &DashModel) {
 fn draw_media_static(cv: &mut Canvas, f: &mut Fonts, m: &DashModel, big: bool) {
     let l = media_layout(big);
     cv.rrect(l.card.0, l.card.1, l.card.2, l.card.3, if big { 18.0 } else { 16.0 }, D_CARD);
+    if m.settings.v[S_ADAPT] == 1 {
+        draw_adaptive_bg(cv, l.card, if big { 18.0 } else { 16.0 }, (l.art_x + l.art / 2.0, l.art_y + l.art / 2.0), &m.bg);
+    }
     let st = &m.media;
     let title = if st.title.is_empty() { "No media playing".to_string() } else { st.title.clone() };
-    let title = f.elide(cv.s, FontId::MonoB, l.title_px, &title, l.tw);
+    let title = f.elide(cv.s, FontId::MonoB, l.title_px, &title, l.tw_text);
     f.draw(cv, FontId::MonoB, l.title_px, l.tx, l.y_title, &title, P_FG, Al::L);
     if !st.artist.is_empty() {
-        let artist = f.elide(cv.s, FontId::Mono, l.artist_px, &st.artist, l.tw);
+        let artist = f.elide(cv.s, FontId::Mono, l.artist_px, &st.artist, l.tw_text);
         f.draw(cv, FontId::Mono, l.artist_px, l.tx, l.y_artist, &artist, D_DIM, Al::L);
     }
     let src = pretty_source(&st.source);
-    if !src.is_empty() {
+    if !src.is_empty() && l.y_source > 0.0 {
         f.draw(cv, FontId::Mono, l.source_px, l.tx, l.y_source, &src, D_MUTED, Al::L);
     }
+    // Lyrics button
+    let pr = ly_btn_rect(big);
+    let lon = big && ly_on();
+    cv.rrect(pr.0, pr.1, pr.2, pr.3, pr.3 / 2.0, if lon { with_alpha(m.accent, 70) } else { [255, 255, 255, 18] });
+    f.draw(cv, FontId::Mono, 12.0, pr.0 + pr.2 / 2.0, pr.1 + pr.3 / 2.0, "Lyrics", if lon { m.accent } else { P_FG }, Al::C);
     // buttons
     let rects = media_btn_rects(&l);
     let rad = if big { 14.0 } else { 10.0 };
@@ -4422,6 +4956,15 @@ struct PanelWin {
     art_small: Option<Pixmap>,
     art_big: Option<Pixmap>,
     art_key: usize,
+    bg_from: [Rgba; 2],
+    bg_to: [Rgba; 2],
+    bg_t0: Instant,
+    bg_ready: bool,
+    ly_scroll: f32,
+    ly_t: Instant,
+    ly_ver: u32,
+    ly_sig: Option<(i32, u32, u8)>,
+    ly_manual: f32,
     wins: Vec<WinInfo>,
     win_hover: Option<usize>,
     scroll: f32,
@@ -5506,6 +6049,7 @@ impl App {
             bt_menu: self.panel.bt_menu,
             bt_scroll: self.panel.bt_scroll,
             bt_confirm: self.panel.bt_confirm,
+            bg: self.bg_now(),
         }
     }
 
@@ -5536,6 +6080,7 @@ impl App {
                 self.panel.snapshot = None;
             }
         }
+        self.ly_step(true); // lyric lines (Media tab with lyrics on)
         self.panel.surf.upload(&self.panel.cv.pm);
     }
 
@@ -5579,6 +6124,12 @@ impl App {
     }
 
     /// (Re)build the circular album-art pixmaps when the track's thumbnail changes.
+    /// Background colours right now: a smooth fade from the previous track's colours.
+    fn bg_now(&self) -> [Rgba; 2] {
+        let e = ease_out((self.panel.bg_t0.elapsed().as_secs_f32() / 0.9).clamp(0.0, 1.0));
+        [mix(self.panel.bg_from[0], self.panel.bg_to[0], e), mix(self.panel.bg_from[1], self.panel.bg_to[1], e)]
+    }
+
     fn panel_sync_art(&mut self) {
         let st = self.media.state();
         let key = arc_key(&st.thumb);
@@ -5586,6 +6137,11 @@ impl App {
             return;
         }
         self.panel.art_key = key;
+        let target = st.thumb.as_ref().and_then(|t| art_palette(&t.rgba, t.w, t.h)).unwrap_or([self.dash_accent, self.dash_accent2]);
+        self.panel.bg_from = if self.panel.bg_ready { self.bg_now() } else { target };
+        self.panel.bg_to = target;
+        self.panel.bg_t0 = Instant::now();
+        self.panel.bg_ready = true;
         let s = self.s;
         match st.thumb.as_ref().and_then(|t| thumb_to_pixmap(t)) {
             Some(pm) => {
@@ -5827,6 +6383,17 @@ impl App {
                 }
             }
         }
+        if self.panel.tab == 1 && ly_on() {
+            ly_ensure(&st);
+            let v = LY_VER.load(Ordering::Relaxed);
+            if v != self.panel.ly_ver {
+                self.panel.ly_ver = v;
+                self.panel.ly_sig = None;
+            }
+        }
+        if self.panel.tab <= 1 && self.panel.bg_t0.elapsed() < Duration::from_millis(1000) {
+            redraw = true; // the background colours are still fading
+        }
         if self.panel.tab == 0 {
             let v = BT_VER.load(Ordering::Relaxed);
             if v != self.panel.bt_ver {
@@ -5890,7 +6457,12 @@ impl App {
                 }
             }
         }
-        let want = if self.panel.live { 1000 / vis_fps() } else { 120 };
+        if let Some((x0, y0, x1, y1)) = self.ly_step(false) {
+            self.panel.surf.upload_rect(&self.panel.cv.pm, x0, y0, x1, y1);
+            let (wx, wy, a) = self.panel.cur;
+            self.panel.surf.present_dirty(self.panel.hwnd, wx, wy, self.panel.surf.w, self.panel.surf.h, a, (x0, y0, x1, y1));
+        }
+        let want = if self.panel.live || self.ly_animating() { 1000 / vis_fps() } else { 120 };
         if want != self.panel.frame_ms {
             self.panel.frame_ms = want;
             unsafe {
@@ -5977,6 +6549,10 @@ impl App {
         } else if self.panel.tab == 0 && in_rect(bt_chip_rect(), x, y) {
             self.bt_chip_down(x, y);
         } else if self.panel.tab <= 1 {
+            if in_rect(ly_btn_rect(self.panel.tab == 1), x, y) {
+                self.ly_click();
+                return;
+            }
             let pr = dash_prog_rect(self.panel.tab == 1);
             if in_rect(pr, x, y) {
                 if self.media.state().duration > 0.0 {
@@ -6091,6 +6667,14 @@ impl App {
     }
 
     fn panel_wheel(&mut self, delta: f32) {
+        if self.panel.tab == 1 && ly_on() {
+            let (status, lines) = ly_snapshot();
+            if status == LyStatus::Plain {
+                let max = lines.len().saturating_sub(1) as f32;
+                self.panel.ly_manual = (self.panel.ly_manual - delta / 120.0 * 2.0).clamp(0.0, max);
+            }
+            return;
+        }
         if self.panel.tab == 0 && bt_open() {
             let max = bt_snapshot().devs.len().saturating_sub(BT_ROWS);
             let ns = if delta > 0.0 { self.panel.bt_scroll.saturating_sub(1) } else { (self.panel.bt_scroll + 1).min(max) };
@@ -6497,6 +7081,72 @@ impl App {
         }
     }
 
+    fn ly_animating(&self) -> bool {
+        self.panel.tab == 1 && ly_on() && self.media.state().playing
+    }
+
+    /// Lyrics button: on the Dashboard tab it jumps to the Media tab with lyrics on; there it toggles them.
+    fn ly_click(&mut self) {
+        if self.panel.tab == 0 {
+            LY_ON.store(true, Ordering::Relaxed);
+            ly_reset();
+            self.panel.ly_scroll = 0.0;
+            self.panel.ly_manual = 0.0;
+            self.panel.ly_sig = None;
+            self.set_tab(1);
+        } else {
+            let on = !ly_on();
+            LY_ON.store(on, Ordering::Relaxed);
+            if on {
+                ly_reset();
+            }
+            self.panel.ly_scroll = 0.0;
+            self.panel.ly_manual = 0.0;
+            self.panel.ly_sig = None;
+            self.render_panel_full();
+            self.panel_present();
+        }
+    }
+
+    /// Draws the lyric lines when something changed (a new line, scrolling, new lyrics); returns the pixel rectangle touched.
+    fn ly_step(&mut self, force: bool) -> Option<(i32, i32, i32, i32)> {
+        if self.panel.tab != 1 || !ly_on() || self.panel.state != PState::Open || !self.panel.intro_done {
+            return None;
+        }
+        let st = self.media.state();
+        let (status, lines) = ly_snapshot();
+        let mut pos = st.position;
+        if st.playing && st.duration > 0.0 {
+            pos += st.pos_at.elapsed().as_secs_f64() * st.rate;
+        }
+        let target = match status {
+            LyStatus::Synced => (lines.partition_point(|l| l.t <= pos + 0.15) as i32 - 1).max(0) as f32,
+            LyStatus::Plain => self.panel.ly_manual,
+            _ => 0.0,
+        };
+        let now = Instant::now();
+        let dt = now.duration_since(self.panel.ly_t).as_secs_f32().min(0.2);
+        self.panel.ly_t = now;
+        let diff = target - self.panel.ly_scroll;
+        if diff.abs() > 6.0 || diff.abs() < 0.003 {
+            self.panel.ly_scroll = target;
+        } else {
+            self.panel.ly_scroll += diff * (1.0 - (-dt * 9.0).exp());
+        }
+        let sig = ((self.panel.ly_scroll * 200.0) as i32, LY_VER.load(Ordering::Relaxed), status as u8);
+        if !force && self.panel.ly_sig == Some(sig) {
+            return None;
+        }
+        self.panel.ly_sig = Some(sig);
+        let region = ly_region();
+        let s = self.s;
+        let rect = (((region.0 * s) as i32) - 2, ((region.1 * s) as i32) - 2, (((region.0 + region.2) * s) as i32) + 2, (((region.1 + region.3) * s) as i32) + 2);
+        let snap = self.panel.snapshot.as_ref()?;
+        copy_region(&mut self.panel.cv.pm, snap, rect.0, rect.1, rect.2, rect.3);
+        draw_lyrics(&mut self.panel.cv, &mut self.fonts, region, status, &lines, self.panel.ly_scroll, self.dash_accent);
+        Some(rect)
+    }
+
     fn bt_redraw(&mut self) {
         self.render_panel_full();
         self.panel_present();
@@ -6885,6 +7535,15 @@ fn build_app() -> Result<App, String> {
                 art_small: None,
                 art_big: None,
                 art_key: usize::MAX,
+                bg_from: [[56, 189, 248, 255], [168, 85, 247, 255]],
+                bg_to: [[56, 189, 248, 255], [168, 85, 247, 255]],
+                bg_t0: Instant::now(),
+                bg_ready: false,
+                ly_scroll: 0.0,
+                ly_t: Instant::now(),
+                ly_ver: 0,
+                ly_sig: None,
+                ly_manual: 0.0,
                 wins: Vec::new(),
                 win_hover: None,
                 scroll: 0.0,
