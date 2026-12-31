@@ -37,6 +37,8 @@ features = [
 version = "0.58"
 features = [
     "Foundation",
+    "Foundation_Collections",
+    "Devices_Radios",
     "Media_Control",
     "Storage_Streams",
     "Win32_System_WinRT",
