@@ -11,7 +11,7 @@ Now playing, a live audio visualizer, calendar, weather, system stats, Bluetooth
 ![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)
 ![No GPU needed](https://img.shields.io/badge/rendering-CPU%20only-6fa8dc)
 
-<img width="1420" height="920" alt="e2d32af9-522f-4492-81ba-044088fe0814" src="https://github.com/user-attachments/assets/76fe4fab-5ddd-4413-9dcb-2028a866947e" />
+<img width="1220" height="720" alt="e2d32af9-522f-4492-81ba-044088fe0814" src="https://github.com/user-attachments/assets/76fe4fab-5ddd-4413-9dcb-2028a866947e" />
 
 </div>
 
@@ -21,7 +21,6 @@ Now playing, a live audio visualizer, calendar, weather, system stats, Bluetooth
 
 Taskbar Media sits next to your system tray as a small pill. It shows what's playing and dances to your audio. Click it for a compact player, or hold your cursor on the thin line at the bottom of the screen to open the dashboard.
 
-Everything is drawn on the CPU, so no GPU is needed. It's one small exe with no installer.
 
 ## Features
 
