@@ -1,3 +1,4 @@
+
 [README.md](https://github.com/user-attachments/files/37049711/README.md)
 <div align="center">
 
@@ -10,7 +11,7 @@ Now playing, a live audio visualizer, calendar, weather, system stats, Bluetooth
 ![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)
 ![No GPU needed](https://img.shields.io/badge/rendering-CPU%20only-6fa8dc)
 
-<img src="docs/dashboard.png" alt="Taskbar Media dashboard" width="560">
+<img width="1520" height="980" alt="e2d32af9-522f-4492-81ba-044088fe0814" src="https://github.com/user-attachments/assets/76fe4fab-5ddd-4413-9dcb-2028a866947e" />
 
 </div>
 
